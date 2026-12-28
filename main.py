@@ -15,10 +15,38 @@ import shutil
 import string
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
+from io import BytesIO
+from pathlib import Path
 
 import flet as ft
+
+try:
+    import pymupdf  # type: ignore
+
+    _HAS_PYMUPDF = True
+except Exception:
+    pymupdf = None
+    _HAS_PYMUPDF = False
+
+try:
+    import pypdf  # type: ignore
+
+    _HAS_PYPDF = True
+except Exception:
+    pypdf = None
+    _HAS_PYPDF = False
+
+try:
+    from PIL import Image, ImageOps  # type: ignore
+
+    _HAS_PIL = True
+except Exception:
+    Image = None
+    ImageOps = None
+    _HAS_PIL = False
 
 
 # ============================================================
@@ -192,6 +220,346 @@ CONVERSIONS = {
 
 
 # ============================================================
+#  PDF LAB ENGINE (SELF-CONTAINED: DESKTOP + ANDROID)
+# ============================================================
+PDF_PRESETS = {
+    "Light": (250, 200, 82, "Best quality, mild reduction"),
+    "Balanced": (180, 150, 62, "Recommended size & quality"),
+    "Strong": (120, 96, 38, "Smallest file, ideal for uploads"),
+}
+PAGE_SIZES_PT = {
+    "A4": (595.28, 841.89),
+    "Letter": (612.0, 792.0),
+    "Legal": (612.0, 1008.0),
+    "Fit to Image": None,
+}
+MAX_DIM_OPTIONS = {
+    "Original": 0,
+    "2400 px": 2400,
+    "1600 px": 1600,
+    "1200 px": 1200,
+}
+
+
+def format_bytes(size: int) -> str:
+    val = max(0.0, float(size))
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024 or unit == "GB":
+            return f"{val:.0f} {unit}" if unit == "B" else f"{val:.2f} {unit}"
+        val /= 1024.0
+    return f"{size} B"
+
+
+def unique_out_path(dest_dir: Path, stem: str, suffix: str = ".pdf") -> Path:
+    safe_stem = re.sub(r'[<>:"/\\|?*]+', "_", stem).strip(" ._") or "output"
+    candidate = dest_dir / f"{safe_stem}{suffix}"
+    n = 2
+    while candidate.exists():
+        candidate = dest_dir / f"{safe_stem}_{n}{suffix}"
+        n += 1
+    return candidate
+
+
+def _to_rgb_white_bg(img):
+    img = ImageOps.exif_transpose(img)
+    if img.mode in ("RGBA", "LA"):
+        bg = Image.new("RGB", img.size, (255, 255, 255))
+        bg.paste(img, mask=img.split()[-1])
+        return bg
+    if img.mode == "P":
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[-1])
+        return bg
+    return img if img.mode == "RGB" else img.convert("RGB")
+
+
+def compress_pdf_file(
+    input_path: str,
+    output_dir: str,
+    output_name: str = "",
+    preset: str = "Balanced",
+    custom_quality: int = 62,
+    custom_dpi: int = 150,
+    grayscale: bool = False,
+    strip_meta: bool = True,
+) -> dict:
+    src = Path(input_path).expanduser()
+    if not src.is_file():
+        return {"ok": False, "message": "Source PDF file not found."}
+
+    if preset in PDF_PRESETS:
+        dpi_thr, dpi_tgt, quality, _ = PDF_PRESETS[preset]
+    else:
+        quality = max(15, min(95, int(custom_quality)))
+        dpi_tgt = max(72, min(300, int(custom_dpi)))
+        dpi_thr = max(dpi_tgt + 1, int(dpi_tgt * 1.15))
+
+    out_dir = Path(output_dir).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = (output_name or "").strip()
+    if stem.lower().endswith(".pdf"):
+        stem = stem[:-4]
+    dest = unique_out_path(out_dir, stem or f"{src.stem}_compressed", ".pdf")
+    orig_bytes = src.stat().st_size
+
+    try:
+        if _HAS_PYMUPDF:
+            backend = "PyMuPDF"
+            fd1, tmp_lossy = tempfile.mkstemp(prefix=".knest_cmp_", suffix=".pdf", dir=str(out_dir))
+            os.close(fd1)
+            fd2, tmp_lossless = tempfile.mkstemp(prefix=".knest_cmp0_", suffix=".pdf", dir=str(out_dir))
+            os.close(fd2)
+            doc = None
+            try:
+                doc = pymupdf.open(str(src))
+                if doc.is_encrypted:
+                    raise ValueError("PDF is password-protected.")
+                pages = len(doc)
+                if strip_meta:
+                    try:
+                        doc.set_metadata({})
+                        doc.del_xml_metadata()
+                    except Exception:
+                        pass
+                doc.save(tmp_lossless, garbage=4, deflate=True, deflate_images=True, deflate_fonts=True, clean=True)
+                safe_tgt = max(72, int(dpi_tgt))
+                safe_thr = max(safe_tgt + 1, int(dpi_thr))
+                try:
+                    doc.rewrite_images(
+                        dpi_threshold=safe_thr,
+                        dpi_target=safe_tgt,
+                        quality=max(15, min(95, int(quality))),
+                        lossy=True,
+                        lossless=True,
+                        bitonal=True,
+                        color=True,
+                        gray=True,
+                        set_to_gray=bool(grayscale),
+                    )
+                except Exception:
+                    pass
+                try:
+                    doc.subset_fonts()
+                except Exception:
+                    pass
+                doc.save(tmp_lossy, garbage=4, deflate=True, deflate_images=True, deflate_fonts=True, clean=True)
+                doc.close()
+                doc = None
+                s1, s2 = Path(tmp_lossy).stat().st_size, Path(tmp_lossless).stat().st_size
+                best_tmp, best_sz = (tmp_lossy, s1) if s1 <= s2 else (tmp_lossless, s2)
+                if best_sz < orig_bytes:
+                    os.replace(best_tmp, dest)
+                else:
+                    shutil.copy2(src, dest)
+            finally:
+                if doc is not None:
+                    try:
+                        doc.close()
+                    except Exception:
+                        pass
+                for p in (tmp_lossy, tmp_lossless):
+                    if os.path.exists(p):
+                        try:
+                            os.unlink(p)
+                        except OSError:
+                            pass
+        elif _HAS_PYPDF:
+            backend = "pypdf + Pillow"
+            reader = pypdf.PdfReader(str(src))
+            if reader.is_encrypted:
+                raise ValueError("PDF is password-protected.")
+            writer = pypdf.PdfWriter(clone_from=reader)
+            pages = len(writer.pages)
+            if strip_meta:
+                try:
+                    writer.metadata = None
+                except Exception:
+                    pass
+            max_px = max(800, int(dpi_tgt * 11))
+            for pg in writer.pages:
+                if _HAS_PIL:
+                    try:
+                        for img_file in pg.images:
+                            pil_img = img_file.image
+                            if pil_img is None:
+                                continue
+                            work = _to_rgb_white_bg(pil_img)
+                            if grayscale:
+                                work = work.convert("L")
+                            if max(work.size) > max_px:
+                                work.thumbnail((max_px, max_px), Image.Resampling.LANCZOS)
+                            buf = BytesIO()
+                            work.save(buf, format="JPEG", quality=max(15, min(95, int(quality))), optimize=True)
+                            raw_new = buf.getvalue()
+                            if len(raw_new) < len(img_file.data):
+                                img_file.replace(Image.open(BytesIO(raw_new)), quality=int(quality))
+                    except Exception:
+                        pass
+                try:
+                    pg.compress_content_streams()
+                except Exception:
+                    pass
+            try:
+                writer.compress_identical_objects(remove_duplicates=True, remove_unreferenced=True)
+            except Exception:
+                pass
+            fd, tmp_out = tempfile.mkstemp(prefix=".knest_pypdf_", suffix=".pdf", dir=str(out_dir))
+            os.close(fd)
+            try:
+                with open(tmp_out, "wb") as f:
+                    writer.write(f)
+                if Path(tmp_out).stat().st_size < orig_bytes:
+                    os.replace(tmp_out, dest)
+                else:
+                    shutil.copy2(src, dest)
+            finally:
+                if os.path.exists(tmp_out):
+                    try:
+                        os.unlink(tmp_out)
+                    except OSError:
+                        pass
+        else:
+            return {"ok": False, "message": "PDF library missing (requires pypdf + pillow)."}
+
+        out_bytes = dest.stat().st_size
+        saved_bytes = max(0, orig_bytes - out_bytes)
+        pct = ((orig_bytes - out_bytes) / max(orig_bytes, 1)) * 100.0
+        msg = "Already well-optimized — kept original size." if out_bytes >= orig_bytes else f"Saved {pct:.1f}% ({format_bytes(saved_bytes)})."
+        return {
+            "ok": True,
+            "output_path": str(dest),
+            "original_bytes": orig_bytes,
+            "compressed_bytes": out_bytes,
+            "saved_bytes": saved_bytes,
+            "saved_percent": max(0.0, pct),
+            "pages": pages,
+            "backend": backend,
+            "message": msg,
+        }
+    except Exception as ex:
+        if dest.exists():
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+        return {"ok": False, "message": f"Compression failed: {ex}"}
+
+
+def images_to_pdf_file(
+    image_paths: list[str],
+    output_dir: str,
+    output_name: str = "images_merged",
+    page_size: str = "A4",
+    orientation: str = "Auto",
+    margin_pt: float = 16.0,
+    quality: int = 82,
+    max_dim_px: int = 2400,
+    dpi: float = 150.0,
+) -> dict:
+    if not _HAS_PIL:
+        return {"ok": False, "message": "Pillow is required for Image → PDF conversion."}
+    valid = [Path(p).expanduser() for p in image_paths if p and Path(p).expanduser().is_file()]
+    if not valid:
+        return {"ok": False, "message": "Add at least one valid image."}
+
+    out_dir = Path(output_dir).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = (output_name or "images_merged").strip()
+    if stem.lower().endswith(".pdf"):
+        stem = stem[:-4]
+    dest = unique_out_path(out_dir, stem or "images_merged", ".pdf")
+
+    base = PAGE_SIZES_PT.get(page_size)
+    margin = max(0.0, min(72.0, float(margin_pt)))
+    q = max(35, min(95, int(quality)))
+    render_dpi = max(72.0, min(300.0, float(dpi)))
+    cap = max(0, int(max_dim_px))
+
+    pdf_pages = []
+    try:
+        for p in valid:
+            with Image.open(p) as raw:
+                img = _to_rgb_white_bg(raw)
+                if cap > 0 and max(img.size) > cap:
+                    img.thumbnail((cap, cap), Image.Resampling.LANCZOS)
+                if base is None:
+                    if margin > 0:
+                        m_px = int((margin / 72.0) * render_dpi)
+                        canvas = Image.new("RGB", (img.width + 2 * m_px, img.height + 2 * m_px), (255, 255, 255))
+                        canvas.paste(img, (m_px, m_px))
+                        img = canvas
+                    pdf_pages.append(img.copy())
+                else:
+                    pw, ph = base
+                    if orientation == "Landscape":
+                        pw, ph = max(pw, ph), min(pw, ph)
+                    elif orientation == "Portrait":
+                        pw, ph = min(pw, ph), max(pw, ph)
+                    elif img.width > img.height:
+                        pw, ph = max(pw, ph), min(pw, ph)
+                    else:
+                        pw, ph = min(pw, ph), max(pw, ph)
+                    cw = max(200, int((pw / 72.0) * render_dpi))
+                    ch = max(200, int((ph / 72.0) * render_dpi))
+                    m_px = int((margin / 72.0) * render_dpi)
+                    aw, ah = max(100, cw - 2 * m_px), max(100, ch - 2 * m_px)
+                    scale = min(aw / img.width, ah / img.height)
+                    nw, nh = max(1, int(img.width * scale)), max(1, int(img.height * scale))
+                    resized = img.resize((nw, nh), Image.Resampling.LANCZOS)
+                    canvas = Image.new("RGB", (cw, ch), (255, 255, 255))
+                    canvas.paste(resized, ((cw - nw) // 2, (ch - nh) // 2))
+                    pdf_pages.append(canvas)
+
+        pdf_pages[0].save(
+            str(dest),
+            format="PDF",
+            save_all=True,
+            append_images=pdf_pages[1:],
+            resolution=render_dpi,
+            quality=q,
+            optimize=True,
+        )
+        if _HAS_PYMUPDF and dest.exists():
+            fd, tmp = tempfile.mkstemp(prefix=".knest_imgpdf_", suffix=".pdf", dir=str(out_dir))
+            os.close(fd)
+            try:
+                doc = pymupdf.open(str(dest))
+                doc.save(tmp, garbage=4, deflate=True, clean=True)
+                doc.close()
+                if Path(tmp).stat().st_size < dest.stat().st_size:
+                    os.replace(tmp, dest)
+            except Exception:
+                pass
+            finally:
+                if os.path.exists(tmp):
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+        return {
+            "ok": True,
+            "output_path": str(dest),
+            "output_bytes": dest.stat().st_size,
+            "pages": len(pdf_pages),
+            "message": f"Created {len(pdf_pages)}-page PDF.",
+        }
+    except Exception as ex:
+        if dest.exists():
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+        return {"ok": False, "message": f"Conversion failed: {ex}"}
+    finally:
+        for im in pdf_pages:
+            try:
+                im.close()
+            except Exception:
+                pass
+
+
+# ============================================================
 #  STORAGE
 # ============================================================
 DATA_NAME = "hub_mobile_data.json"
@@ -339,6 +707,26 @@ def main(page: ft.Page):
         "sw_laps": [],
         "cd_end": 0.0,
         "cd_left": 0.0,
+        # PDF Lab state
+        "pdf_lab_sub": 0,
+        "pdf_cmp_src": "",
+        "pdf_cmp_name": "",
+        "pdf_cmp_preset": "Balanced",
+        "pdf_cmp_quality": 62,
+        "pdf_cmp_dpi": 150,
+        "pdf_cmp_gray": False,
+        "pdf_cmp_strip": True,
+        "pdf_cmp_busy": False,
+        "pdf_cmp_result": None,
+        "img2pdf_files": [],
+        "img2pdf_name": "images_merged",
+        "img2pdf_page_size": "A4",
+        "img2pdf_orient": "Auto",
+        "img2pdf_max_dim": "2400 px",
+        "img2pdf_margin": 16,
+        "img2pdf_quality": 82,
+        "img2pdf_busy": False,
+        "img2pdf_result": None,
     }
     live = {}  # controls refreshed by the clock task
 
@@ -393,10 +781,11 @@ def main(page: ft.Page):
         page.update()
 
     def dialog(title, controls, actions):
+        dlg_w = min(330, max(250, (getattr(page, "width", None) or 360) - 64))
         dlg = ft.AlertDialog(
             title=ft.Text(title, size=18, weight=ft.FontWeight.BOLD),
             content=ft.Column(
-                controls, tight=True, spacing=12, width=330, scroll=ft.ScrollMode.AUTO,
+                controls, tight=True, spacing=12, width=dlg_w, scroll=ft.ScrollMode.AUTO,
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=actions,
@@ -630,6 +1019,56 @@ def main(page: ft.Page):
         if files and files[0].path:
             callback(keep_copy(files[0].path))
             page.update()
+
+    async def pick_multi_files(callback, extensions):
+        try:
+            files = await file_picker.pick_files(
+                allow_multiple=True,
+                file_type=ft.FilePickerFileType.CUSTOM,
+                allowed_extensions=extensions,
+            )
+        except Exception as ex:
+            toast(f"File picker unavailable: {ex}", error=True)
+            return
+        paths = [keep_copy(f.path) for f in (files or []) if getattr(f, "path", None)]
+        if paths:
+            callback(paths)
+            page.update()
+
+    async def save_pdf_copy(src_path):
+        if not src_path or not os.path.exists(src_path):
+            toast("PDF not found", error=True)
+            return
+        try:
+            with open(src_path, "rb") as f:
+                payload = f.read()
+            dest = await file_picker.save_file(
+                file_name=os.path.basename(src_path),
+                file_type=ft.FilePickerFileType.CUSTOM,
+                allowed_extensions=["pdf"],
+                src_bytes=payload,
+            )
+            if dest and not is_mobile() and not page.web:
+                with open(dest, "wb") as f:
+                    f.write(payload)
+            if dest or page.web:
+                toast("PDF saved to your device")
+        except Exception as ex:
+            toast(f"Could not save PDF: {ex}", error=True)
+
+    def pdf_output_dir(src_path=""):
+        if is_mobile():
+            out = os.path.join(store.files_dir, "pdf_lab")
+            os.makedirs(out, exist_ok=True)
+            return out
+        if src_path and os.path.isfile(src_path):
+            return os.path.dirname(src_path)
+        dl = os.path.join(os.path.expanduser("~"), "Downloads")
+        if os.path.isdir(dl):
+            return dl
+        out = os.path.join(store.root, "output_pdfs")
+        os.makedirs(out, exist_ok=True)
+        return out
 
     def picker_button(label, callback, extensions, icon=ft.Icons.UPLOAD_FILE):
         return secondary(label, lambda _: page.run_task(pick_file, callback, extensions), icon=icon)
@@ -1015,6 +1454,13 @@ def main(page: ft.Page):
             ),
             ft.Row(
                 [
+                    tile("PDF Compress", "Shrink PDF size", "LAB", lambda _: goto(1, tools_sub=2, pdf_lab_sub=0)),
+                    tile("Image → PDF", "Merge & reorder", "NEW", lambda _: goto(1, tools_sub=2, pdf_lab_sub=1)),
+                ],
+                spacing=10,
+            ),
+            ft.Row(
+                [
                     tile("Vault", "IDs, logins, tickets", str(vault_count), lambda _: goto(4, vault_sub=0)),
                     tile("PDF Library", "Nested folders", str(len(state["pdf_links"])), lambda _: goto(4, vault_sub=3)),
                 ],
@@ -1048,10 +1494,401 @@ def main(page: ft.Page):
     def build_tools():
         sub = state["tools_sub"]
         out = [
-            screen_title("Tools", "Calculate, solve, time, convert"),
-            segmented(["Calc", "Circuit", "Timer", "Units"], sub, lambda i: set_state("tools_sub", i)),
+            screen_title("Tools", "Calculate, solve, PDFs, time, convert"),
+            segmented(["Calc", "Circuit", "PDF", "Timer", "Units"], sub, lambda i: set_state("tools_sub", i)),
         ]
-        out += [build_calc, build_circuit, build_timer, build_units][sub]()
+        out += [build_calc, build_circuit, build_pdf_lab, build_timer, build_units][sub]()
+        return out
+
+    def save_pdf_to_library(path):
+        if not path:
+            return
+        title = os.path.splitext(os.path.basename(path))[0]
+        if any(item.get("path") == path for item in state["pdf_links"]):
+            toast("Already in Vault PDFs")
+            return
+        state["pdf_links"].append({"id": new_id(), "folder": "Root", "title": title, "path": path})
+        save("pdf_links")
+        toast(f"Saved '{title}' to Vault PDFs")
+
+    def build_pdf_lab():
+        psub = state["pdf_lab_sub"]
+        head = [segmented(["Compress PDF", "Image → PDF"], psub, lambda i: set_state("pdf_lab_sub", i))]
+        return head + (build_pdf_compress() if psub == 0 else build_img_to_pdf())
+
+    def build_pdf_compress():
+        src = state["pdf_cmp_src"]
+        src_ok = bool(src and os.path.isfile(src))
+        src_size = os.path.getsize(src) if src_ok else 0
+        preset = state["pdf_cmp_preset"]
+        busy = state["pdf_cmp_busy"]
+        res = state["pdf_cmp_result"]
+        engine = "PyMuPDF" if _HAS_PYMUPDF else ("pypdf + Pillow" if _HAS_PYPDF else "Missing PDF libs")
+
+        def picked_pdf(path):
+            state["pdf_cmp_src"] = path
+            state["pdf_cmp_result"] = None
+            refresh()
+
+        name_in = field("Output name (optional)", value=state["pdf_cmp_name"])
+        name_in.on_change = lambda e: state.__setitem__("pdf_cmp_name", e.control.value or "")
+
+        preset_row = segmented(
+            ["Light", "Balanced", "Strong", "Custom"],
+            ["Light", "Balanced", "Strong", "Custom"].index(preset) if preset in ("Light", "Balanced", "Strong", "Custom") else 1,
+            lambda i: set_state("pdf_cmp_preset", ["Light", "Balanced", "Strong", "Custom"][i]),
+        )
+
+        q_lbl = ft.Text(f"JPEG Quality: {state['pdf_cmp_quality']}%", size=12, color=MUTED)
+        d_lbl = ft.Text(f"Target DPI: {state['pdf_cmp_dpi']}", size=12, color=MUTED)
+
+        def on_q(e):
+            v = int(e.control.value)
+            state["pdf_cmp_quality"] = v
+            q_lbl.value = f"JPEG Quality: {v}%"
+            page.update()
+
+        def on_d(e):
+            v = int(e.control.value)
+            state["pdf_cmp_dpi"] = v
+            d_lbl.value = f"Target DPI: {v}"
+            page.update()
+
+        custom_ctrls = []
+        if preset == "Custom":
+            custom_ctrls = [
+                q_lbl,
+                ft.Slider(min=20, max=95, divisions=15, value=state["pdf_cmp_quality"], active_color=accent(), on_change=on_q),
+                d_lbl,
+                ft.Slider(min=72, max=300, divisions=19, value=state["pdf_cmp_dpi"], active_color=accent(), on_change=on_d),
+            ]
+
+        async def run_compress():
+            try:
+                out_dir = pdf_output_dir(src)
+                result = await asyncio.to_thread(
+                    compress_pdf_file,
+                    src,
+                    out_dir,
+                    state["pdf_cmp_name"],
+                    state["pdf_cmp_preset"],
+                    state["pdf_cmp_quality"],
+                    state["pdf_cmp_dpi"],
+                    state["pdf_cmp_gray"],
+                    state["pdf_cmp_strip"],
+                )
+                state["pdf_cmp_result"] = result
+                state["pdf_cmp_busy"] = False
+                refresh()
+                toast(result["message"], error=not result["ok"])
+            except Exception as ex:
+                state["pdf_cmp_busy"] = False
+                refresh()
+                toast(f"Compression error: {ex}", error=True)
+
+        def start(_):
+            if not src_ok:
+                toast("Choose a PDF file first", error=True)
+                return
+            if state["pdf_cmp_busy"]:
+                return
+            state["pdf_cmp_busy"] = True
+            state["pdf_cmp_result"] = None
+            refresh()
+            page.run_task(run_compress)
+
+        out = [
+            form_card(
+                ft.Row(
+                    [
+                        ft.Text("SOURCE PDF", size=11, weight=ft.FontWeight.BOLD, color=MUTED, expand=True),
+                        pill(engine, GOOD if (_HAS_PYMUPDF or _HAS_PYPDF) else BAD, CARD_ALT),
+                    ]
+                ),
+                list_row(
+                    os.path.basename(src) if src_ok else "No PDF selected",
+                    f"{format_bytes(src_size)}" if src_ok else "Tap Choose PDF to load a file",
+                    badge(ft.Icons.PICTURE_AS_PDF, WARN if src_ok else MUTED),
+                    actions=[
+                        icon_button(ft.Icons.CLOSE, lambda _: (state.update(pdf_cmp_src="", pdf_cmp_result=None), refresh()), tooltip="Clear")
+                    ]
+                    if src_ok
+                    else [],
+                ),
+                picker_button("Choose PDF", picked_pdf, ["pdf"], ft.Icons.FOLDER_OPEN),
+            ),
+            form_card(
+                ft.Text("COMPRESSION", size=11, weight=ft.FontWeight.BOLD, color=MUTED),
+                preset_row,
+                ft.Text(
+                    PDF_PRESETS[preset][3] if preset in PDF_PRESETS else f"Custom: {state['pdf_cmp_quality']}% quality • {state['pdf_cmp_dpi']} DPI",
+                    size=11,
+                    color=MUTED,
+                ),
+                *custom_ctrls,
+                ft.Row(
+                    [
+                        ft.Switch(label="Grayscale", value=state["pdf_cmp_gray"], active_color=accent(), on_change=lambda e: state.__setitem__("pdf_cmp_gray", bool(e.control.value))),
+                        ft.Switch(label="Strip metadata", value=state["pdf_cmp_strip"], active_color=accent(), on_change=lambda e: state.__setitem__("pdf_cmp_strip", bool(e.control.value))),
+                    ],
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                ),
+                name_in,
+                primary("Compressing..." if busy else "Compress PDF", start, ft.Icons.COMPRESS, disabled=busy or not src_ok),
+            ),
+        ]
+
+        if busy:
+            out.append(card(ft.Row([ft.ProgressRing(width=20, height=20, stroke_width=2.5, color=accent()), ft.Text("Compressing PDF...", size=13, color=MUTED)], spacing=12, alignment=ft.MainAxisAlignment.CENTER)))
+
+        if res:
+            if res["ok"]:
+                ratio = min(1.0, max(0.0, res["compressed_bytes"] / max(res["original_bytes"], 1)))
+                out.append(
+                    card(
+                        ft.Column(
+                            [
+                                ft.Row(
+                                    [
+                                        ft.Icon(ft.Icons.CHECK_CIRCLE, color=GOOD, size=18),
+                                        ft.Text("Done", size=15, weight=ft.FontWeight.BOLD, expand=True),
+                                        pill(f"-{res['saved_percent']:.1f}%", GOOD, "#66052e16"),
+                                    ],
+                                    spacing=6,
+                                ),
+                                ft.Row(
+                                    [
+                                        ft.Text(format_bytes(res["original_bytes"]), size=14, weight=ft.FontWeight.BOLD),
+                                        ft.Icon(ft.Icons.ARROW_FORWARD, size=16, color=MUTED),
+                                        ft.Text(format_bytes(res["compressed_bytes"]), size=14, weight=ft.FontWeight.BOLD, color=GOOD),
+                                        ft.Container(expand=True),
+                                        ft.Text(f"{res['pages']} pg • {res['backend']}", size=11, color=MUTED),
+                                    ],
+                                    spacing=6,
+                                ),
+                                ft.ProgressBar(value=ratio, color=GOOD, bgcolor=CARD_ALT, height=6, border_radius=4),
+                                ft.Text(os.path.basename(res["output_path"]), size=11, color=MUTED, max_lines=1),
+                                ft.Row(
+                                    [
+                                        primary("Save Copy" if is_mobile() else "Open PDF", lambda _, p=res["output_path"]: page.run_task(save_pdf_copy if is_mobile() else open_target, p), ft.Icons.DOWNLOAD if is_mobile() else ft.Icons.OPEN_IN_NEW, expand=True),
+                                        secondary("Share" if is_mobile() else "Add to Vault", lambda _, p=res["output_path"]: page.run_task(open_target, p) if is_mobile() else save_pdf_to_library(p), ft.Icons.SHARE if is_mobile() else ft.Icons.BOOKMARK_ADD_OUTLINED, expand=True),
+                                    ],
+                                    spacing=8,
+                                ),
+                                *(
+                                    [secondary("Add to Vault PDFs", lambda _, p=res["output_path"]: save_pdf_to_library(p), ft.Icons.BOOKMARK_ADD_OUTLINED)]
+                                    if is_mobile()
+                                    else []
+                                ),
+                            ],
+                            spacing=10,
+                            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                        )
+                    )
+                )
+            else:
+                out.append(card(ft.Text(res["message"], size=13, color=BAD)))
+        return out
+
+    def build_img_to_pdf():
+        images = state["img2pdf_files"]
+        busy = state["img2pdf_busy"]
+        res = state["img2pdf_result"]
+
+        def on_added(paths):
+            added = 0
+            for p in paths:
+                if p not in images:
+                    images.append(p)
+                    added += 1
+            if added:
+                state["img2pdf_result"] = None
+                toast(f"Added {added} image(s)")
+            refresh()
+
+        def move(idx, delta):
+            nxt = idx + delta
+            if 0 <= nxt < len(images):
+                images[idx], images[nxt] = images[nxt], images[idx]
+                refresh()
+
+        def remove(idx):
+            images.pop(idx)
+            refresh()
+
+        name_in = field("Output PDF name", value=state["img2pdf_name"])
+        name_in.on_change = lambda e: state.__setitem__("img2pdf_name", e.control.value or "")
+        ps_dd = dropdown("Page size", state["img2pdf_page_size"], list(PAGE_SIZES_PT.keys()), expand=True)
+        ps_dd.on_select = lambda e: state.__setitem__("img2pdf_page_size", e.control.value)
+        or_dd = dropdown("Orientation", state["img2pdf_orient"], ["Auto", "Portrait", "Landscape"], expand=True)
+        or_dd.on_select = lambda e: state.__setitem__("img2pdf_orient", e.control.value)
+        dim_dd = dropdown("Max image size", state["img2pdf_max_dim"], list(MAX_DIM_OPTIONS.keys()))
+        dim_dd.on_select = lambda e: state.__setitem__("img2pdf_max_dim", e.control.value)
+
+        m_lbl = ft.Text(f"Margin: {int(state['img2pdf_margin'])} pt", size=12, color=MUTED)
+        q_lbl = ft.Text(f"Quality: {int(state['img2pdf_quality'])}%", size=12, color=MUTED)
+
+        def on_m(e):
+            v = int(e.control.value)
+            state["img2pdf_margin"] = v
+            m_lbl.value = f"Margin: {v} pt"
+            page.update()
+
+        def on_q(e):
+            v = int(e.control.value)
+            state["img2pdf_quality"] = v
+            q_lbl.value = f"Quality: {v}%"
+            page.update()
+
+        async def run_convert():
+            try:
+                out_dir = pdf_output_dir()
+                max_px = MAX_DIM_OPTIONS.get(state["img2pdf_max_dim"], 2400)
+                result = await asyncio.to_thread(
+                    images_to_pdf_file,
+                    list(images),
+                    out_dir,
+                    state["img2pdf_name"],
+                    state["img2pdf_page_size"],
+                    state["img2pdf_orient"],
+                    float(state["img2pdf_margin"]),
+                    int(state["img2pdf_quality"]),
+                    max_px,
+                )
+                state["img2pdf_result"] = result
+                state["img2pdf_busy"] = False
+                refresh()
+                toast(result["message"], error=not result["ok"])
+            except Exception as ex:
+                state["img2pdf_busy"] = False
+                refresh()
+                toast(f"Conversion error: {ex}", error=True)
+
+        def start(_):
+            if not images:
+                toast("Add at least one image first", error=True)
+                return
+            if state["img2pdf_busy"]:
+                return
+            state["img2pdf_busy"] = True
+            state["img2pdf_result"] = None
+            refresh()
+            page.run_task(run_convert)
+
+        out = [
+            form_card(
+                ft.Row(
+                    [
+                        ft.Text(f"IMAGES ({len(images)})", size=11, weight=ft.FontWeight.BOLD, color=MUTED, expand=True),
+                        pill("Pillow" if _HAS_PIL else "Missing Pillow", GOOD if _HAS_PIL else BAD, CARD_ALT),
+                    ]
+                ),
+                ft.Row(
+                    [
+                        primary(
+                            "Add Images",
+                            lambda _: page.run_task(pick_multi_files, on_added, ["png", "jpg", "jpeg", "webp", "bmp"]),
+                            ft.Icons.ADD_PHOTO_ALTERNATE,
+                            expand=True,
+                        ),
+                        *(
+                            [secondary("Clear", lambda _: (images.clear(), state.__setitem__("img2pdf_result", None), refresh()), ft.Icons.DELETE_SWEEP_OUTLINED)]
+                            if images
+                            else []
+                        ),
+                    ],
+                    spacing=8,
+                ),
+            ),
+        ]
+
+        if not images:
+            out.append(empty(ft.Icons.COLLECTIONS_OUTLINED, "Add one or more photos to merge into a PDF."))
+        else:
+            for i, p in enumerate(images):
+                ok = os.path.isfile(p)
+                sz = format_bytes(os.path.getsize(p)) if ok else "Missing"
+                thumb = (
+                    ft.Container(
+                        ft.Image(src=p, width=38, height=38, fit=ft.BoxFit.COVER, border_radius=8),
+                        width=38,
+                        height=38,
+                        border_radius=8,
+                        clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                    )
+                    if ok
+                    else badge(ft.Icons.BROKEN_IMAGE_OUTLINED)
+                )
+                out.append(
+                    list_row(
+                        f"{i + 1}. {os.path.basename(p)}",
+                        sz,
+                        thumb,
+                        actions=[
+                            icon_button(ft.Icons.ARROW_UPWARD, lambda _, idx=i: move(idx, -1), size=17, disabled=i == 0),
+                            icon_button(ft.Icons.ARROW_DOWNWARD, lambda _, idx=i: move(idx, 1), size=17, disabled=i == len(images) - 1),
+                            icon_button(ft.Icons.CLOSE, lambda _, idx=i: remove(idx), color=BAD, size=17),
+                        ],
+                    )
+                )
+
+        out.append(
+            form_card(
+                ft.Text("LAYOUT & EXPORT", size=11, weight=ft.FontWeight.BOLD, color=MUTED),
+                name_in,
+                ft.Row([ps_dd, or_dd], spacing=8),
+                dim_dd,
+                m_lbl,
+                ft.Slider(min=0, max=48, divisions=12, value=state["img2pdf_margin"], active_color=accent(), on_change=on_m),
+                q_lbl,
+                ft.Slider(min=40, max=95, divisions=11, value=state["img2pdf_quality"], active_color=accent(), on_change=on_q),
+                primary(
+                    "Converting..." if busy else f"Convert {len(images)} Image(s) to PDF",
+                    start,
+                    ft.Icons.PICTURE_AS_PDF,
+                    disabled=busy or not images,
+                ),
+            )
+        )
+
+        if busy:
+            out.append(card(ft.Row([ft.ProgressRing(width=20, height=20, stroke_width=2.5, color=accent()), ft.Text("Building PDF...", size=13, color=MUTED)], spacing=12, alignment=ft.MainAxisAlignment.CENTER)))
+
+        if res:
+            if res["ok"]:
+                out.append(
+                    card(
+                        ft.Column(
+                            [
+                                ft.Row(
+                                    [
+                                        ft.Icon(ft.Icons.CHECK_CIRCLE, color=GOOD, size=18),
+                                        ft.Text("PDF Created", size=15, weight=ft.FontWeight.BOLD, expand=True),
+                                        pill(f"{res['pages']} pg • {format_bytes(res['output_bytes'])}", GOOD, "#66052e16"),
+                                    ],
+                                    spacing=6,
+                                ),
+                                ft.Text(os.path.basename(res["output_path"]), size=12, color=MUTED, max_lines=1),
+                                ft.Row(
+                                    [
+                                        primary("Save Copy" if is_mobile() else "Open PDF", lambda _, p=res["output_path"]: page.run_task(save_pdf_copy if is_mobile() else open_target, p), ft.Icons.DOWNLOAD if is_mobile() else ft.Icons.OPEN_IN_NEW, expand=True),
+                                        secondary("Share" if is_mobile() else "Add to Vault", lambda _, p=res["output_path"]: page.run_task(open_target, p) if is_mobile() else save_pdf_to_library(p), ft.Icons.SHARE if is_mobile() else ft.Icons.BOOKMARK_ADD_OUTLINED, expand=True),
+                                    ],
+                                    spacing=8,
+                                ),
+                                *(
+                                    [secondary("Add to Vault PDFs", lambda _, p=res["output_path"]: save_pdf_to_library(p), ft.Icons.BOOKMARK_ADD_OUTLINED)]
+                                    if is_mobile()
+                                    else []
+                                ),
+                            ],
+                            spacing=10,
+                            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                        )
+                    )
+                )
+            else:
+                out.append(card(ft.Text(res["message"], size=13, color=BAD)))
         return out
 
     def build_calc():
@@ -1381,7 +2218,7 @@ def main(page: ft.Page):
                     if state["tab"] == 1:
                         refresh()
                     dlg = dialog("Time's up", [ft.Text("Your countdown has finished.")], [ft.TextButton("OK", on_click=lambda _: close(dlg))])
-                if state["tab"] == 1 and state["tools_sub"] == 2:
+                if state["tab"] == 1 and state["tools_sub"] == 3:
                     for name, running, value in (
                         ("sw", state["sw_running"], lambda: fmt_stopwatch(stopwatch_value())),
                         ("cd", state["cd_end"], lambda: fmt_countdown(countdown_left())),
@@ -1750,7 +2587,8 @@ def main(page: ft.Page):
     # ========================================================
     def build_vault():
         if not vault_open():
-            pin_in = field("Vault PIN", password=True, can_reveal_password=True, autofocus=True, keyboard_type=ft.KeyboardType.NUMBER, width=280)
+            lock_w = min(280, max(220, (getattr(page, "width", None) or 360) - 64))
+            pin_in = field("Vault PIN", password=True, can_reveal_password=True, autofocus=True, keyboard_type=ft.KeyboardType.NUMBER, width=lock_w)
 
             def unlock(_):
                 if try_pin(pin_in.value):
@@ -1766,7 +2604,7 @@ def main(page: ft.Page):
                             ft.Text("Vault locked", size=22, weight=ft.FontWeight.BOLD),
                             ft.Text("It locks again when you leave this tab.", size=12, color=MUTED),
                             pin_in,
-                            primary("Unlock", unlock, width=280),
+                            primary("Unlock", unlock, width=lock_w),
                         ],
                         horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                         spacing=14,
@@ -2035,7 +2873,15 @@ def main(page: ft.Page):
                     p.get("title", ""),
                     os.path.basename(p.get("path", "")) or p.get("path", ""),
                     badge(ft.Icons.PICTURE_AS_PDF, WARN),
-                    actions=[open_button(p.get("path")), delete_button("pdf_links", p, "PDF")],
+                    actions=[
+                        *(
+                            [icon_button(ft.Icons.COMPRESS, lambda _, path=p.get("path"): goto(1, tools_sub=2, pdf_lab_sub=0, pdf_cmp_src=path, pdf_cmp_result=None), color=GOOD, tooltip="Compress")]
+                            if p.get("path") and os.path.isfile(p.get("path"))
+                            else []
+                        ),
+                        open_button(p.get("path")),
+                        delete_button("pdf_links", p, "PDF"),
+                    ],
                 )
             )
         if not (children or files):
@@ -2121,7 +2967,7 @@ def main(page: ft.Page):
                     ft.Row(items, spacing=6, tight=True),
                     bgcolor=accent() if active else ft.Colors.TRANSPARENT,
                     border_radius=24,
-                    padding=ft.Padding.symmetric(horizontal=15 if active else 11, vertical=10),
+                    padding=ft.Padding.symmetric(horizontal=13 if active else 9, vertical=10),
                     animate=ft.Animation(180, ft.AnimationCurve.EASE_OUT),
                     on_click=lambda _, x=i: switch_tab(x),
                 )
@@ -2130,7 +2976,7 @@ def main(page: ft.Page):
     def refresh():
         """Rebuild the current screen. Scroll position is kept if the screen is the same."""
         tab = state["tab"]
-        sub = {1: state["tools_sub"], 2: (state["notes_sub"], state["editing_note_id"] is None), 4: (state["vault_sub"], state["pdf_cwd"], vault_open())}.get(tab)
+        sub = {1: (state["tools_sub"], state["pdf_lab_sub"]), 2: (state["notes_sub"], state["editing_note_id"] is None), 4: (state["vault_sub"], state["pdf_cwd"], vault_open())}.get(tab)
         live.clear()
         controls = builders[tab]() + [ft.Container(height=90)]
         if view["key"] != (tab, sub):
@@ -2157,7 +3003,13 @@ def main(page: ft.Page):
     )
     page.add(
         ft.SafeArea(
-            ft.Stack([content, ft.Container(nav, left=16, right=16, bottom=14)], expand=True),
+            ft.Stack([content, ft.Container(nav, left=14, right=14, bottom=12)], expand=True),
+            avoid_intrusions_left=True,
+            avoid_intrusions_top=True,
+            avoid_intrusions_right=True,
+            avoid_intrusions_bottom=True,
+            maintain_bottom_view_padding=True,
+            minimum_padding=ft.Padding.only(top=6, bottom=4),
             expand=True,
         )
     )
