@@ -1,0 +1,28 @@
+# Personal app data & backups — NEVER commit these!
+hub_mobile_data.json
+knest_backup_*.json
+*.bak
+output_pdfs/
+assets/icon_old_backup.png
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Flet / Flutter build outputs
+build/
+dist/
+*.apk
+*.aab
+*.ipa
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
