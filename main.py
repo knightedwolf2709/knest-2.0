@@ -131,29 +131,60 @@ _BIN_OPS = {
 }
 
 
-def calculate(expr: str, degrees: bool = True) -> str:
-    src = expr.replace("×", "*").replace("÷", "/").replace("^", "**")
+def calculate(expr: str, degrees: bool = True, ans: float = 0.0) -> str:
+    src = expr.replace("×", "*").replace("÷", "/").replace("^", "**").replace("√(", "sqrt(").replace("√", "sqrt")
+    src = src.replace("ANS", f"({ans})").replace("Ans", f"({ans})")
     # implicit multiplication: 2π, 3(4+1), (2)(3), 2sin(30)
-    src = re.sub(r"(?<=[0-9.π)e])(?=[π(sctle])|(?<=[π)e])(?=[0-9])", "*", src)
+    src = re.sub(r"(?<=[0-9.π)e])(?=[π(asctl])|(?<=[π)e])(?=[0-9])", "*", src)
     src = src.replace("π", "pi")
     src += ")" * max(0, src.count("(") - src.count(")"))
 
     def to_rad(x):
         return math.radians(x) if degrees else x
 
+    def from_rad(x):
+        return math.degrees(x) if degrees else x
+
     def tangent(x):
         if abs(math.cos(to_rad(x))) < 1e-12:
             raise ValueError("undefined")
         return math.tan(to_rad(x))
 
+    def factorial(x):
+        if not float(x).is_integer() or int(x) < 0 or int(x) > 170:
+            raise ValueError("factorial domain")
+        return float(math.factorial(int(x)))
+
+    def npr(n, r):
+        ni, ri = int(n), int(r)
+        if not (float(n).is_integer() and float(r).is_integer() and 0 <= ri <= ni <= 170):
+            raise ValueError("nPr domain")
+        return float(math.perm(ni, ri))
+
+    def ncr(n, r):
+        ni, ri = int(n), int(r)
+        if not (float(n).is_integer() and float(r).is_integer() and 0 <= ri <= ni <= 170):
+            raise ValueError("nCr domain")
+        return float(math.comb(ni, ri))
+
     funcs = {
         "sin": lambda x: math.sin(to_rad(x)),
         "cos": lambda x: math.cos(to_rad(x)),
         "tan": tangent,
+        "asin": lambda x: from_rad(math.asin(x)),
+        "acos": lambda x: from_rad(math.acos(x)),
+        "atan": lambda x: from_rad(math.atan(x)),
+        "sinh": math.sinh,
+        "cosh": math.cosh,
+        "tanh": math.tanh,
         "sqrt": math.sqrt,
+        "cbrt": lambda x: math.copysign(abs(x) ** (1.0 / 3.0), x),
         "log": math.log10,
         "ln": math.log,
+        "abs": abs,
+        "fact": factorial,
     }
+    funcs2 = {"nPr": npr, "nCr": ncr, "mod": lambda a, b: a % b}
     names = {"pi": math.pi, "e": math.e}
 
     def walk(node):
@@ -166,8 +197,12 @@ def calculate(expr: str, degrees: bool = True) -> str:
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
             value = walk(node.operand)
             return -value if isinstance(node.op, ast.USub) else value
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in funcs and len(node.args) == 1:
-            return funcs[node.func.id](walk(node.args[0]))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            fname = node.func.id
+            if fname in funcs and len(node.args) == 1:
+                return funcs[fname](walk(node.args[0]))
+            if fname in funcs2 and len(node.args) == 2:
+                return funcs2[fname](walk(node.args[0]), walk(node.args[1]))
         raise ValueError("unsupported")
 
     result = walk(ast.parse(src, mode="eval").body)
@@ -177,6 +212,290 @@ def calculate(expr: str, degrees: bool = True) -> str:
         result = 0.0
     # upper-case E so scientific notation is not confused with the constant e
     return f"{result:.12g}".replace("e", "E")
+
+
+def solve_quadratic(a: float, b: float, c: float) -> str:
+    if abs(a) < 1e-12:
+        if abs(b) < 1e-12:
+            return "Not a valid equation (a = 0, b = 0)."
+        return f"Linear root: x = {-c / b:.6g}"
+    disc = b * b - 4 * a * c
+    h = -b / (2 * a)
+    k = c - b * b / (4 * a)
+    if disc > 1e-12:
+        r1 = (-b + math.sqrt(disc)) / (2 * a)
+        r2 = (-b - math.sqrt(disc)) / (2 * a)
+        return f"Δ = {disc:.4g}  (2 real roots)\nx₁ = {r1:.6g}\nx₂ = {r2:.6g}\nVertex = ({h:.4g}, {k:.4g})"
+    if abs(disc) <= 1e-12:
+        return f"Δ = 0  (double root)\nx = {h:.6g}\nVertex = ({h:.4g}, {k:.4g})"
+    imag = math.sqrt(-disc) / (2 * a)
+    return f"Δ = {disc:.4g}  (complex roots)\nx = {h:.5g} ± {abs(imag):.5g}j\nVertex = ({h:.4g}, {k:.4g})"
+
+
+def solve_linear_system(matrix: list[list[float]], rhs: list[float]) -> list[float]:
+    """Solve Ax = b via Gaussian elimination with partial pivoting."""
+    n = len(rhs)
+    aug = [list(matrix[i]) + [rhs[i]] for i in range(n)]
+    for col in range(n):
+        piv = max(range(col, n), key=lambda r: abs(aug[r][col]))
+        if abs(aug[piv][col]) < 1e-12:
+            raise ValueError("No unique solution (singular system)")
+        aug[col], aug[piv] = aug[piv], aug[col]
+        for r in range(col + 1, n):
+            factor = aug[r][col] / aug[col][col]
+            for c in range(col, n + 1):
+                aug[r][c] -= factor * aug[col][c]
+    x = [0.0] * n
+    for r in range(n - 1, -1, -1):
+        val = aug[r][n] - sum(aug[r][c] * x[c] for c in range(r + 1, n))
+        x[r] = val / aug[r][r]
+    return x
+
+
+# ============================================================
+#  TAMIL CALENDAR ENGINE (OFFLINE ASTRONOMICAL — LAHIRI)
+# ============================================================
+TAMIL_MONTHS = [
+    ("சித்திரை", "Chithirai"),
+    ("வைகாசி", "Vaikasi"),
+    ("ஆனி", "Aani"),
+    ("ஆடி", "Aadi"),
+    ("ஆவணி", "Aavani"),
+    ("புரட்டாசி", "Purattasi"),
+    ("ஐப்பசி", "Aippasi"),
+    ("கார்த்திகை", "Karthigai"),
+    ("மார்கழி", "Margazhi"),
+    ("தை", "Thai"),
+    ("மாசி", "Maasi"),
+    ("பங்குனி", "Panguni"),
+]
+
+TAMIL_WEEKDAYS = [
+    ("திங்கள்", "Mon"),
+    ("செவ்வாய்", "Tue"),
+    ("புதன்", "Wed"),
+    ("வியாழன்", "Thu"),
+    ("வெள்ளி", "Fri"),
+    ("சனி", "Sat"),
+    ("ஞாயிறு", "Sun"),
+]
+
+# 60-year Tamil cycle (index 0 = Prabhava; 1987-88 CE = Prabhava)
+TAMIL_YEARS_60 = [
+    "பிரபவ", "விபவ", "சுக்ல", "பிரமோதூத", "பிரஜோற்பத்தி", "ஆங்கீரச",
+    "ஸ்ரீமுக", "பவ", "யுவ", "தாது", "ஈஸ்வர", "வெகுதான்ய",
+    "பிரமாதி", "விக்கிரம", "விஷு", "சித்ரபானு", "சுபானு", "தாரண",
+    "பார்த்திப", "விய", "சர்வஜித்", "சர்வதாரி", "விரோதி", "விக்ருதி",
+    "கர", "நந்தன", "விஜய", "ஜய", "மன்மத", "துன்முகி",
+    "ஹேவிளம்பி", "விளம்பி", "விகாரி", "சார்வரி", "பிலவ", "சுபகிருது",
+    "சோபகிருது", "குரோதி", "விஸ்வாவசு", "பராபவ", "பிலவங்க", "கீலக",
+    "சௌமிய", "சாதாரண", "விரோதிகிருது", "பரிதாபி", "பிரமாதீச", "ஆனந்த",
+    "ராட்சச", "நள", "பிங்கள", "காளயுக்தி", "சித்தார்த்தி", "ரௌத்ரி",
+    "துன்மதி", "துந்துபி", "ருத்ரோத்காரி", "ரக்தாட்சி", "குரோதன", "அட்சய",
+]
+
+TAMIL_TITHIS = [
+    "பிரதமை", "துவிதியை", "திருதியை", "சதுர்த்தி", "பஞ்சமி",
+    "சஷ்டி", "சப்தமி", "அஷ்டமி", "நவமி", "தசமி",
+    "ஏகாதசி", "துவாதசி", "திரயோதசி", "சதுர்த்தசி", "பௌர்ணமி",
+    "பிரதமை", "துவிதியை", "திருதியை", "சதுர்த்தி", "பஞ்சமி",
+    "சஷ்டி", "சப்தமி", "அஷ்டமி", "நவமி", "தசமி",
+    "ஏகாதசி", "துவாதசி", "திரயோதசி", "சதுர்த்தசி", "அமாவாசை",
+]
+
+TAMIL_NAKSHATRAS = [
+    "அஸ்வினி", "பரணி", "கார்த்திகை", "ரோகிணி", "மிருகசீரிடம்", "திருவாதிரை",
+    "புனர்பூசம்", "பூசம்", "ஆயில்யம்", "மகம்", "பூரம்", "உத்திரம்",
+    "அஸ்தம்", "சித்திரை", "சுவாதி", "விசாகம்", "அனுஷம்", "கேட்டை",
+    "மூலம்", "பூராடம்", "உத்திராடம்", "திருவோணம்", "அவிட்டம்", "சதயம்",
+    "பூரட்டாதி", "உத்திரட்டாதி", "ரேவதி",
+]
+
+# Weekday-indexed timings (0=Monday .. 6=Sunday), standard 6 AM–6 PM IST
+RAHU_KALAM = {
+    0: "7:30 – 9:00 AM",
+    1: "3:00 – 4:30 PM",
+    2: "12:00 – 1:30 PM",
+    3: "1:30 – 3:00 PM",
+    4: "10:30 AM – 12:00 PM",
+    5: "9:00 – 10:30 AM",
+    6: "4:30 – 6:00 PM",
+}
+YAMAGANDAM = {
+    0: "10:30 AM – 12:00 PM",
+    1: "9:00 – 10:30 AM",
+    2: "7:30 – 9:00 AM",
+    3: "6:00 – 7:30 AM",
+    4: "3:00 – 4:30 PM",
+    5: "1:30 – 3:00 PM",
+    6: "12:00 – 1:30 PM",
+}
+KULIGAI = {
+    0: "1:30 – 3:00 PM",
+    1: "12:00 – 1:30 PM",
+    2: "10:30 AM – 12:00 PM",
+    3: "9:00 – 10:30 AM",
+    4: "7:30 – 9:00 AM",
+    5: "6:00 – 7:30 AM",
+    6: "3:00 – 4:30 PM",
+}
+# Nalla Neram (Morning, Evening) indexed by weekday (0=Monday .. 6=Sunday), IST
+NALLA_NERAM = {
+    0: ("6:15 – 7:15 AM", "3:00 – 4:00 PM"),
+    1: ("7:45 – 8:45 AM", "4:45 – 5:45 PM"),
+    2: ("9:15 – 10:15 AM", "4:45 – 5:45 PM"),
+    3: ("10:45 – 11:45 AM", "12:15 – 1:15 PM"),
+    4: ("9:15 – 10:15 AM", "4:45 – 5:45 PM"),
+    5: ("7:45 – 8:45 AM", "4:45 – 5:45 PM"),
+    6: ("7:45 – 8:45 AM", "3:15 – 4:15 PM"),
+}
+
+
+def _jd_utc(dt_utc: datetime.datetime) -> float:
+    y, m = dt_utc.year, dt_utc.month
+    d = dt_utc.day + (dt_utc.hour + dt_utc.minute / 60.0 + dt_utc.second / 3600.0) / 24.0
+    if m <= 2:
+        y -= 1
+        m += 12
+    a = y // 100
+    b = 2 - a + a // 4
+    return int(365.25 * (y + 4716)) + int(30.6001 * (m + 1)) + d + b - 1524.5
+
+
+def _lahiri_ayanamsa(jd: float) -> float:
+    t = (jd - 2451545.0) / 36525.0
+    return 23.853056 + 1.39697128 * t + 0.0003086 * t * t
+
+
+def _sun_sid_lon(d: datetime.date, hour_ist: float = 12.0) -> float:
+    dt_utc = datetime.datetime(d.year, d.month, d.day) + datetime.timedelta(hours=hour_ist - 5.5)
+    jd = _jd_utc(dt_utc)
+    t = (jd - 2451545.0) / 36525.0
+    l0 = (280.46646 + 36000.76983 * t + 0.0003032 * t * t) % 360.0
+    m = math.radians((357.52911 + 35999.05029 * t - 0.0001537 * t * t) % 360.0)
+    c = (1.914602 - 0.004817 * t) * math.sin(m) + (0.019993 - 0.000101 * t) * math.sin(2 * m) + 0.000289 * math.sin(3 * m)
+    omega = math.radians(125.04 - 1934.136 * t)
+    trop = (l0 + c - 0.00569 - 0.00478 * math.sin(omega)) % 360.0
+    return (trop - _lahiri_ayanamsa(jd)) % 360.0
+
+
+def _moon_sid_lon(d: datetime.date, hour_ist: float = 12.0) -> float:
+    dt_utc = datetime.datetime(d.year, d.month, d.day) + datetime.timedelta(hours=hour_ist - 5.5)
+    jd = _jd_utc(dt_utc)
+    t = (jd - 2451545.0) / 36525.0
+    lp = (218.3164477 + 481267.88123421 * t - 0.0015786 * t * t) % 360.0
+    D = math.radians((297.8501921 + 445267.1114034 * t) % 360.0)
+    M = math.radians((357.5291092 + 35999.0502909 * t) % 360.0)
+    Mp = math.radians((134.9633964 + 477198.8675055 * t) % 360.0)
+    F = math.radians((93.2720950 + 483202.0175233 * t) % 360.0)
+    trop = (
+        lp
+        + 6.288774 * math.sin(Mp)
+        + 1.274027 * math.sin(2 * D - Mp)
+        + 0.658314 * math.sin(2 * D)
+        + 0.213618 * math.sin(2 * Mp)
+        - 0.185116 * math.sin(M)
+        - 0.114332 * math.sin(2 * F)
+        + 0.058793 * math.sin(2 * D - 2 * Mp)
+        + 0.057066 * math.sin(2 * D - M - Mp)
+        + 0.053322 * math.sin(2 * D + Mp)
+        + 0.045758 * math.sin(2 * D - M)
+    ) % 360.0
+    return (trop - _lahiri_ayanamsa(jd)) % 360.0
+
+
+def _tithi_at(d: datetime.date, hour_ist: float) -> int:
+    diff = (_moon_sid_lon(d, hour_ist) - _sun_sid_lon(d, hour_ist)) % 360.0
+    return int(diff // 12.0) + 1  # 1..30 (15=Pournami, 30=Amavasai)
+
+
+def _nakshatra_at(d: datetime.date, hour_ist: float) -> int:
+    return int(_moon_sid_lon(d, hour_ist) // (360.0 / 27.0))  # 0..26 (21=Thiruvonam)
+
+
+def tamil_date_info(d: datetime.date) -> dict:
+    """Compute Tamil month/day/year, tithi, nakshatra, viratham flags & Rahu Kalam."""
+    m_idx = int(_sun_sid_lon(d, 18.0) // 30.0)
+    t_day = 1
+    prev = d - datetime.timedelta(days=1)
+    while int(_sun_sid_lon(prev, 18.0) // 30.0) == m_idx and t_day < 35:
+        t_day += 1
+        prev -= datetime.timedelta(days=1)
+
+    # Tamil solar year starts on Chithirai 1 (~Apr 14)
+    start_greg = d.year if (d.month > 4 or (d.month == 4 and m_idx == 0)) else (d.year - 1)
+    t_year = TAMIL_YEARS_60[(start_greg - 1987) % 60]
+
+    t_am = _tithi_at(d, 6.0)
+    t_noon = _tithi_at(d, 12.0)
+    t_pm = _tithi_at(d, 18.0)
+    t_next_am = _tithi_at(d + datetime.timedelta(days=1), 6.0)
+    t_prev_pm = _tithi_at(d - datetime.timedelta(days=1), 18.0)
+
+    n_am = _nakshatra_at(d, 6.0)
+    n_pm = _nakshatra_at(d, 18.0)
+    n_next_am = _nakshatra_at(d + datetime.timedelta(days=1), 6.0)
+    n_prev_am = _nakshatra_at(d - datetime.timedelta(days=1), 6.0)
+
+    # Single-day assignment rules so consecutive days aren't double-marked
+    is_pournami = (t_pm == 15) or (t_am == 15 and t_prev_pm != 15 and t_next_am != 15)
+    is_amavasai = (t_noon == 30) or (t_am == 30 and _tithi_at(d - datetime.timedelta(days=1), 12.0) != 30)
+    is_thiruvonam = (n_am == 21) or (n_pm == 21 and n_prev_am != 21 and n_next_am != 21)
+    is_ekadashi = t_am in (11, 26)
+    is_pradosham = t_pm in (13, 28)
+    is_krithigai = n_am == 2
+
+    paksha = "வளர்பிறை" if t_am <= 15 else "தேய்பிறை"
+    paksha_en = "Shukla" if t_am <= 15 else "Krishna"
+
+    events = []
+    if is_pournami:
+        events.append(("பௌர்ணமி", "Pournami"))
+    if is_amavasai:
+        events.append(("அமாவாசை", "Amavasai"))
+    if is_thiruvonam:
+        events.append(("திருவோண விரதம்", "Thiruvona Viratham"))
+    if is_ekadashi:
+        events.append(("ஏகாதசி", "Ekadashi"))
+    if is_pradosham:
+        events.append(("பிரதோஷம்", "Pradosham"))
+    if is_krithigai:
+        events.append(("கார்த்திகை விரதம்", "Krithigai"))
+    if m_idx == 0 and t_day == 1:
+        events.append(("தமிழ் புத்தாண்டு", "Tamil New Year"))
+    if m_idx == 9 and t_day == 1:
+        events.append(("தைப் பொங்கல்", "Thai Pongal"))
+    if m_idx == 9 and t_day == 2:
+        events.append(("மாட்டுப் பொங்கல்", "Mattu Pongal"))
+
+    wd = d.weekday()
+    return {
+        "month_idx": m_idx,
+        "month_ta": TAMIL_MONTHS[m_idx][0],
+        "month_en": TAMIL_MONTHS[m_idx][1],
+        "day": t_day,
+        "year_ta": t_year,
+        "weekday_ta": TAMIL_WEEKDAYS[wd][0],
+        "weekday_en": TAMIL_WEEKDAYS[wd][1],
+        "tithi_num": t_am,
+        "tithi_ta": TAMIL_TITHIS[t_am - 1],
+        "paksha_ta": paksha,
+        "paksha_en": paksha_en,
+        "nak_idx": n_am,
+        "nak_ta": TAMIL_NAKSHATRAS[n_am],
+        "is_pournami": is_pournami,
+        "is_amavasai": is_amavasai,
+        "is_thiruvonam": is_thiruvonam,
+        "is_ekadashi": is_ekadashi,
+        "is_pradosham": is_pradosham,
+        "is_krithigai": is_krithigai,
+        "events": events,
+        "rahu": RAHU_KALAM[wd],
+        "yama": YAMAGANDAM[wd],
+        "kuligai": KULIGAI[wd],
+        "nalla_am": NALLA_NERAM[wd][0],
+        "nalla_pm": NALLA_NERAM[wd][1],
+    }
 
 
 def solve_power_triangle(v=None, i=None, r=None, p=None):
@@ -563,7 +882,7 @@ def images_to_pdf_file(
 #  STORAGE
 # ============================================================
 DATA_NAME = "hub_mobile_data.json"
-LIST_KEYS = ("notes", "reminders", "transactions", "docs", "passwords", "tickets", "pdf_links", "photos")
+LIST_KEYS = ("notes", "reminders", "transactions", "docs", "passwords", "tickets", "pdf_links", "photos", "cinema_petti")
 BACKUP_KEYS = LIST_KEYS + ("pdf_folders", "user_name", "accent_name", "budget")
 
 
@@ -695,11 +1014,22 @@ def main(page: ft.Page):
         "cal_year": today.year,
         "cal_month": today.month,
         "cal_selected": today.isoformat(),
+        "tam_year": today.year,
+        "tam_month": today.month,
+        "tam_selected": today.isoformat(),
+        "cinema_filter": "All",
+        "cinema_query": "",
         "money_month": today.strftime("%Y-%m"),
         "tx_type": "Expense",
         "calc_expr": "",
         "calc_done": False,
         "calc_degrees": True,
+        "calc_mode": 0,      # 0=Sci, 1=Prog, 2=Eq, 3=Cpx
+        "calc_inv": False,
+        "calc_mem": 0.0,
+        "calc_ans": 0.0,
+        "prog_base": "DEC",
+        "prog_val": "",
         "calc_history": store.get("calc_history", []),
         "sw_running": False,
         "sw_start": 0.0,
@@ -1123,7 +1453,9 @@ def main(page: ft.Page):
     def search_index():
         """(kind, title, searchable text, destination)"""
         for n in state["notes"]:
-            yield "Note", n.get("title", ""), n.get("body", ""), dict(tab=2, notes_sub=1, editing_note_id=n["id"])
+            yield "Note", n.get("title", ""), n.get("body", ""), dict(tab=2, notes_sub=2, editing_note_id=n["id"])
+        for c in state["cinema_petti"]:
+            yield "Cinema", c.get("title", ""), f"{c.get('language', '')} {c.get('type', '')} {c.get('status', '')} {c.get('platform', '')}", dict(tab=2, notes_sub=3)
         for r in state["reminders"]:
             date = r.get("date", "")
             goto = dict(tab=2, notes_sub=0, cal_selected=date)
@@ -1249,6 +1581,13 @@ def main(page: ft.Page):
                         secondary("Export", lambda _: backup(ask_export), ft.Icons.DOWNLOAD, expand=True),
                         secondary("Import", lambda _: backup(lambda: page.run_task(import_backup)), ft.Icons.UPLOAD, expand=True),
                     ]
+                ),
+                ft.Divider(height=6, color=BORDER),
+                ft.Text(
+                    "KNEST v2.0  •  Crafted by Kirthik",
+                    size=11,
+                    color=MUTED,
+                    text_align=ft.TextAlign.CENTER,
                 ),
             ],
             [ft.TextButton("Cancel", on_click=lambda _: close(dlg)), primary("Save", apply)],
@@ -1440,8 +1779,15 @@ def main(page: ft.Page):
         tiles = [
             ft.Row(
                 [
-                    tile("Notes", "Ideas and lists", str(len(state["notes"])), lambda _: goto(2, notes_sub=1, editing_note_id=None)),
+                    tile("Notes", "Ideas and lists", str(len(state["notes"])), lambda _: goto(2, notes_sub=2, editing_note_id=None)),
                     tile("Calendar", "Reminders", str(len(open_rems)), lambda _: goto(2, notes_sub=0)),
+                ],
+                spacing=10,
+            ),
+            ft.Row(
+                [
+                    tile("Tamil Cal", "தமிழ் • விரதம்", "TA", lambda _: goto(2, notes_sub=1)),
+                    tile("Cinema Petti", "Watchlist corner", str(len(state["cinema_petti"])), lambda _: goto(2, notes_sub=3)),
                 ],
                 spacing=10,
             ),
@@ -1892,44 +2238,77 @@ def main(page: ft.Page):
         return out
 
     def build_calc():
-        expr_lbl = ft.Text(state["calc_expr"] or "0", size=34, weight=ft.FontWeight.BOLD, text_align=ft.TextAlign.RIGHT, max_lines=2)
-        preview = ft.Text(" ", size=14, color=MUTED, text_align=ft.TextAlign.RIGHT)
+        mode = state["calc_mode"]
+        mode_bar = segmented(["Sci", "Prog", "Eq", "Cpx"], mode, lambda i: set_state("calc_mode", i))
+        return [mode_bar] + [build_calc_sci, build_calc_prog, build_calc_eq, build_calc_cpx][mode]()
+
+    def build_calc_sci():
+        expr_lbl = ft.Text(state["calc_expr"] or "0", size=30, weight=ft.FontWeight.BOLD, text_align=ft.TextAlign.RIGHT, max_lines=2)
+        preview = ft.Text(" ", size=13, color=MUTED, text_align=ft.TextAlign.RIGHT)
+        mem = state["calc_mem"]
 
         def update_preview():
             preview.value = " "
             if state["calc_expr"] and not state["calc_done"]:
                 try:
-                    preview.value = f"= {calculate(state['calc_expr'], state['calc_degrees'])}"
+                    preview.value = f"= {calculate(state['calc_expr'], state['calc_degrees'], state['calc_ans'])}"
                 except Exception:
                     pass
+
+        def current_numeric():
+            if not state["calc_expr"]:
+                return state["calc_ans"]
+            return float(calculate(state["calc_expr"], state["calc_degrees"], state["calc_ans"]).replace("E", "e"))
+
+        def mem_op(op):
+            try:
+                if op == "MC":
+                    state["calc_mem"] = 0.0
+                    toast("Memory cleared")
+                elif op == "MR":
+                    val_s = f"{state['calc_mem']:.12g}".replace("e", "E")
+                    state["calc_expr"] = ("" if state["calc_done"] else state["calc_expr"]) + val_s
+                    state["calc_done"] = False
+                elif op == "M+":
+                    state["calc_mem"] += current_numeric()
+                    toast(f"M = {state['calc_mem']:.6g}")
+                elif op == "M-":
+                    state["calc_mem"] -= current_numeric()
+                    toast(f"M = {state['calc_mem']:.6g}")
+                refresh()
+            except Exception:
+                toast("Evaluate a valid number first", error=True)
 
         def press(tok):
             expr = state["calc_expr"]
             if tok == "C":
                 expr = ""
             elif tok == "⌫":
-                expr = "" if state["calc_done"] else re.sub(r"(sqrt\(|sin\(|cos\(|tan\(|log\(|ln\(|.)$", "", expr)
+                expr = "" if state["calc_done"] else re.sub(r"(asin\(|acos\(|atan\(|sinh\(|cosh\(|tanh\(|sqrt\(|cbrt\(|fact\(|sin\(|cos\(|tan\(|log\(|ln\(|abs\(|ANS|.)$", "", expr)
             elif tok == "=":
                 if not expr:
                     return
                 try:
-                    result = calculate(expr, state["calc_degrees"])
+                    result = calculate(expr, state["calc_degrees"], state["calc_ans"])
+                    try:
+                        state["calc_ans"] = float(result.replace("E", "e"))
+                    except ValueError:
+                        pass
                 except ZeroDivisionError:
                     toast("Cannot divide by zero", error=True)
                     return
                 except Exception:
                     toast("Check the expression", error=True)
                     return
-                state["calc_history"] = [f"{expr} = {result}"] + state["calc_history"][:19]
+                state["calc_history"] = [f"{expr} = {result}"] + state["calc_history"][:24]
                 state["calc_expr"], state["calc_done"] = result, True
                 save("calc_history")
                 refresh()
                 return
             else:
-                if tok in ("sin", "cos", "tan", "log", "ln", "sqrt"):
+                if tok in ("sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "log", "ln", "sqrt", "cbrt", "abs", "fact"):
                     tok += "("
-                # after "=", a digit starts fresh but an operator continues from the answer
-                if state["calc_done"] and tok not in ("÷", "×", "-", "+", "^"):
+                if state["calc_done"] and tok not in ("÷", "×", "-", "+", "^", "%"):
                     expr = ""
                 expr += tok
             state["calc_expr"], state["calc_done"] = expr, False
@@ -1943,42 +2322,77 @@ def main(page: ft.Page):
                 bg, fg = accent(), "white"
             elif lbl in ("C", "⌫"):
                 bg, fg = "#35111e", BAD
-            elif lbl in ("÷", "×", "-", "+", "^"):
+            elif lbl in ("÷", "×", "-", "+", "^", "%"):
                 bg, fg = accent_soft(), accent()
             elif not (lbl.isdigit() or lbl == "."):
                 bg, fg = "#111827", "#b7c3d8"
+            disp = {"sqrt": "√", "cbrt": "∛", "fact": "n!"}.get(lbl, lbl)
             return ft.Container(
-                ft.Icon(ft.Icons.BACKSPACE_OUTLINED, size=20, color=fg)
+                ft.Icon(ft.Icons.BACKSPACE_OUTLINED, size=19, color=fg)
                 if lbl == "⌫"
-                else ft.Text(lbl, size=18 if len(lbl) == 1 else 14, weight=ft.FontWeight.W_600, color=fg),
+                else ft.Text(disp, size=17 if len(disp) == 1 else 12.5, weight=ft.FontWeight.W_600, color=fg),
                 bgcolor=bg,
-                border_radius=14,
-                height=50,
+                border_radius=13,
+                height=46,
                 alignment=ft.Alignment(0, 0),
-                expand=2 if lbl == "=" else 1,
+                expand=1,
                 ink=True,
                 on_click=lambda _, t=lbl: press(t),
             )
 
+        inv = state["calc_inv"]
+        row1 = ["asin", "acos", "atan", "sinh", "cosh"] if inv else ["sin", "cos", "tan", "log", "ln"]
+        row2 = ["cbrt", "abs", "fact", "tanh", "÷"] if inv else ["sqrt", "(", ")", "^", "÷"]
         rows = [
-            ["sin", "cos", "tan", "log", "ln"],
-            ["sqrt", "(", ")", "^", "÷"],
+            row1,
+            row2,
             ["7", "8", "9", "C", "⌫"],
             ["4", "5", "6", "×", "-"],
             ["1", "2", "3", "+", "π"],
-            ["0", ".", "e", "="],
+            ["0", ".", "e", "ANS", "="],
         ]
         update_preview()
 
-        def toggle_mode(_):
-            state["calc_degrees"] = not state["calc_degrees"]
-            refresh()
+        mem_bar = ft.Row(
+            [
+                ft.Container(
+                    ft.Text(m, size=11, weight=ft.FontWeight.W_600, color=accent() if (m == "MR" and mem != 0) else MUTED),
+                    bgcolor=accent_soft() if (m == "MR" and mem != 0) else CARD_ALT,
+                    border_radius=8,
+                    padding=ft.Padding.symmetric(horizontal=9, vertical=5),
+                    expand=True,
+                    alignment=ft.Alignment(0, 0),
+                    on_click=lambda _, op=m: mem_op(op),
+                )
+                for m in ("MC", "MR", "M+", "M-")
+            ],
+            spacing=5,
+        )
 
         display = ft.Container(
             ft.Column(
                 [
                     ft.Row(
-                        [ft.TextButton("DEG" if state["calc_degrees"] else "RAD", on_click=toggle_mode), ft.Container(expand=True), copy_button(state["calc_expr"], "Value")]
+                        [
+                            ft.Container(
+                                ft.Text("DEG" if state["calc_degrees"] else "RAD", size=11, weight=ft.FontWeight.BOLD, color=accent()),
+                                bgcolor=accent_soft(),
+                                border_radius=8,
+                                padding=ft.Padding.symmetric(horizontal=9, vertical=4),
+                                on_click=lambda _: (state.__setitem__("calc_degrees", not state["calc_degrees"]), refresh()),
+                            ),
+                            ft.Container(
+                                ft.Text("2nd" if not inv else "1st", size=11, weight=ft.FontWeight.BOLD, color="white" if inv else MUTED),
+                                bgcolor=accent() if inv else CARD_ALT,
+                                border_radius=8,
+                                padding=ft.Padding.symmetric(horizontal=9, vertical=4),
+                                on_click=lambda _: (state.__setitem__("calc_inv", not state["calc_inv"]), refresh()),
+                            ),
+                            *([pill(f"M {mem:g}", GOOD, "#66052e16")] if mem != 0 else []),
+                            ft.Container(expand=True),
+                            copy_button(state["calc_expr"] or "0", "Value"),
+                        ],
+                        spacing=6,
                     ),
                     expr_lbl,
                     preview,
@@ -1995,9 +2409,8 @@ def main(page: ft.Page):
             state["calc_expr"], state["calc_done"] = line.rsplit(" = ", 1)[-1], True
             refresh()
 
-        out = [card(ft.Column([display, *[ft.Row([key(k) for k in r], spacing=6) for r in rows]], spacing=6), padding=10)]
+        out = [card(ft.Column([display, mem_bar, *[ft.Row([key(k) for k in r], spacing=5) for r in rows]], spacing=6), padding=10)]
         if state["calc_history"]:
-
             def clear(_):
                 state["calc_history"] = []
                 save("calc_history")
@@ -2006,9 +2419,197 @@ def main(page: ft.Page):
             out.append(section("History", ft.TextButton("Clear", on_click=clear)))
             out += [
                 card(ft.Text(line, size=13), padding=10, radius=12, on_click=lambda _, x=line: reuse(x))
-                for line in state["calc_history"][:6]
+                for line in state["calc_history"][:8]
             ]
         return out
+
+    def build_calc_prog():
+        base_map = {"DEC": 10, "HEX": 16, "OCT": 8, "BIN": 2}
+        base = state["prog_base"]
+        val_in = field(f"Integer ({base})", value=state["prog_val"])
+        hex_out = ft.Text("—", size=14, weight=ft.FontWeight.BOLD, color=accent(), expand=True, selectable=True)
+        dec_out = ft.Text("—", size=14, weight=ft.FontWeight.BOLD, expand=True, selectable=True)
+        oct_out = ft.Text("—", size=14, weight=ft.FontWeight.BOLD, expand=True, selectable=True)
+        bin_out = ft.Text("—", size=13, weight=ft.FontWeight.BOLD, color=GOOD, expand=True, selectable=True)
+
+        def group_bin(n):
+            b = format(n, "b")
+            pad = (-len(b)) % 4
+            b = ("0" * pad) + b
+            return " ".join(b[i:i + 4] for i in range(0, len(b), 4))
+
+        def update_conv(_=None):
+            raw = (val_in.value or "").strip().replace(" ", "")
+            state["prog_val"] = raw
+            if not raw:
+                hex_out.value = dec_out.value = oct_out.value = bin_out.value = "—"
+            else:
+                try:
+                    n = int(raw, base_map[base])
+                    if n < 0:
+                        hex_out.value = f"-0x{abs(n):X}"
+                        dec_out.value = str(n)
+                        oct_out.value = f"-0o{abs(n):o}"
+                        bin_out.value = f"-{group_bin(abs(n))}"
+                    else:
+                        hex_out.value = f"0x{n:X}"
+                        dec_out.value = str(n)
+                        oct_out.value = f"0o{n:o}"
+                        bin_out.value = group_bin(n)
+                except ValueError:
+                    hex_out.value = dec_out.value = oct_out.value = bin_out.value = "Invalid"
+            page.update()
+
+        val_in.on_change = update_conv
+        update_conv()
+
+        # Bitwise ops
+        bw_a = field("A (dec or 0x..)", expand=True)
+        bw_b = field("B (dec or 0x..)", expand=True)
+        bw_out = ft.Text("Result: —", size=13, color=accent(), weight=ft.FontWeight.W_600, selectable=True)
+
+        def parse_int(s):
+            return int((s or "").strip(), 0)
+
+        def do_bw(op):
+            try:
+                a = parse_int(bw_a.value)
+                if op == "NOT":
+                    r = ~a
+                else:
+                    b = parse_int(bw_b.value)
+                    r = {"AND": a & b, "OR": a | b, "XOR": a ^ b, "<<": a << min(b, 64), ">>": a >> max(0, b)}[op]
+                bw_out.value = f"{op}:  DEC {r}  |  HEX {r:#X}  |  BIN {bin(r)}"
+            except ValueError:
+                bw_out.value = "Enter valid integers (e.g. 25 or 0x19)"
+            page.update()
+
+        return [
+            form_card(
+                ft.Text("BASE CONVERTER", size=11, weight=ft.FontWeight.BOLD, color=MUTED),
+                segmented(list(base_map), list(base_map).index(base), lambda i: set_state("prog_base", list(base_map)[i])),
+                val_in,
+                ft.Row([pill("HEX", accent(), accent_soft()), hex_out, copy_button(hex_out.value, "HEX")]),
+                ft.Row([pill("DEC", TEXT, CARD_ALT), dec_out, copy_button(dec_out.value, "DEC")]),
+                ft.Row([pill("OCT", TEXT, CARD_ALT), oct_out, copy_button(oct_out.value, "OCT")]),
+                ft.Row([pill("BIN", GOOD, "#66052e16"), bin_out, copy_button(bin_out.value, "BIN")]),
+            ),
+            form_card(
+                ft.Text("BITWISE OPS", size=11, weight=ft.FontWeight.BOLD, color=MUTED),
+                ft.Row([bw_a, bw_b], spacing=8),
+                ft.Row(
+                    [secondary(op, lambda _, o=op: do_bw(o), expand=True, height=38) for op in ("AND", "OR", "XOR")],
+                    spacing=6,
+                ),
+                ft.Row(
+                    [secondary(op, lambda _, o=op: do_bw(o), expand=True, height=38) for op in ("NOT", "<<", ">>")],
+                    spacing=6,
+                ),
+                bw_out,
+            ),
+        ]
+
+    def build_calc_eq():
+        # Quadratic solver
+        qa, qb, qc = number_field("a", expand=True), number_field("b", expand=True), number_field("c", expand=True)
+        q_out = ft.Text("ax² + bx + c = 0", size=13, color=accent(), weight=ft.FontWeight.W_600, selectable=True)
+
+        def solve_q(_):
+            try:
+                q_out.value = solve_quadratic(parse_number(qa.value), parse_number(qb.value), parse_number(qc.value))
+            except ValueError:
+                q_out.value = "Enter valid numbers for a, b, c"
+            page.update()
+
+        # 2x2 Linear solver
+        m2 = [[number_field("a₁", expand=True), number_field("b₁", expand=True), number_field("c₁", expand=True)],
+              [number_field("a₂", expand=True), number_field("b₂", expand=True), number_field("c₂", expand=True)]]
+        l2_out = ft.Text("a₁x + b₁y = c₁,  a₂x + b₂y = c₂", size=12.5, color=accent(), weight=ft.FontWeight.W_600, selectable=True)
+
+        def solve_2(_):
+            try:
+                A = [[parse_number(m2[0][0].value), parse_number(m2[0][1].value)],
+                     [parse_number(m2[1][0].value), parse_number(m2[1][1].value)]]
+                b = [parse_number(m2[0][2].value), parse_number(m2[1][2].value)]
+                x, y = solve_linear_system(A, b)
+                l2_out.value = f"x = {x:.6g}   |   y = {y:.6g}"
+            except ValueError as ex:
+                l2_out.value = str(ex)
+            page.update()
+
+        # 3x3 Linear solver
+        m3 = [[number_field(f"{'xyz'[c]}{r+1}", expand=True) for c in range(3)] + [number_field(f"d{r+1}", expand=True)] for r in range(3)]
+        l3_out = ft.Text("Solve 3 equations in x, y, z", size=12.5, color=accent(), weight=ft.FontWeight.W_600, selectable=True)
+
+        def solve_3(_):
+            try:
+                A = [[parse_number(m3[r][c].value) for c in range(3)] for r in range(3)]
+                b = [parse_number(m3[r][3].value) for r in range(3)]
+                x, y, z = solve_linear_system(A, b)
+                l3_out.value = f"x = {x:.5g}  |  y = {y:.5g}  |  z = {z:.5g}"
+            except ValueError as ex:
+                l3_out.value = str(ex)
+            page.update()
+
+        return [
+            form_card(
+                ft.Text("QUADRATIC SOLVER", size=11, weight=ft.FontWeight.BOLD, color=MUTED),
+                ft.Row([qa, qb, qc], spacing=6),
+                primary("Solve Quadratic", solve_q),
+                q_out,
+            ),
+            form_card(
+                ft.Text("2×2 LINEAR SYSTEM", size=11, weight=ft.FontWeight.BOLD, color=MUTED),
+                ft.Row(m2[0], spacing=5),
+                ft.Row(m2[1], spacing=5),
+                primary("Solve x, y", solve_2),
+                l2_out,
+            ),
+            form_card(
+                ft.Text("3×3 LINEAR SYSTEM", size=11, weight=ft.FontWeight.BOLD, color=MUTED),
+                ft.Row(m3[0], spacing=4),
+                ft.Row(m3[1], spacing=4),
+                ft.Row(m3[2], spacing=4),
+                primary("Solve x, y, z", solve_3),
+                l3_out,
+            ),
+        ]
+
+    def build_calc_cpx():
+        z1a, z1b = number_field("z₁ Real", expand=True), number_field("z₁ Imag", expand=True)
+        z2a, z2b = number_field("z₂ Real", expand=True), number_field("z₂ Imag", expand=True)
+        out_lbl = ft.Text("Enter z₁ and z₂ (a + jb)", size=13, color=accent(), weight=ft.FontWeight.W_600, selectable=True)
+
+        def fmt_z(z: complex) -> str:
+            sign = "+" if z.imag >= 0 else "-"
+            mag, ang = cmath.polar(z)
+            return f"Rect:  {z.real:.5g} {sign} j{abs(z.imag):.5g}\nPolar: {mag:.5g} ∠ {math.degrees(ang):.2f}°"
+
+        def run_op(op):
+            try:
+                z1 = complex(parse_number(z1a.value), parse_number(z1b.value))
+                if op in ("|z₁|", "conj"):
+                    out_lbl.value = f"|z₁| = {abs(z1):.6g}  ∠  {math.degrees(cmath.phase(z1)):.2f}°" if op == "|z₁|" else fmt_z(z1.conjugate())
+                else:
+                    z2 = complex(parse_number(z2a.value), parse_number(z2b.value))
+                    res = {"+": z1 + z2, "-": z1 - z2, "×": z1 * z2, "÷": z1 / z2}[op]
+                    out_lbl.value = f"z₁ {op} z₂:\n{fmt_z(res)}"
+            except ZeroDivisionError:
+                out_lbl.value = "Cannot divide by 0 + j0"
+            except ValueError:
+                out_lbl.value = "Enter valid numbers"
+            page.update()
+
+        return [
+            form_card(
+                ft.Text("COMPLEX ARITHMETIC", size=11, weight=ft.FontWeight.BOLD, color=MUTED),
+                ft.Row([z1a, z1b], spacing=6),
+                ft.Row([z2a, z2b], spacing=6),
+                ft.Row([primary(op, lambda _, o=op: run_op(o), expand=True, height=40) for op in ("+", "-", "×", "÷")], spacing=6),
+                ft.Row([secondary("|z₁|", lambda _: run_op("|z₁|"), expand=True, height=38), secondary("conj(z₁)", lambda _: run_op("conj"), expand=True, height=38)], spacing=6),
+                out_lbl,
+            )
+        ]
 
     def build_circuit():
         # Ohm's law
@@ -2266,8 +2867,451 @@ def main(page: ft.Page):
             state["editing_note_id"] = None
             set_state("notes_sub", i)
 
-        head = [screen_title("Plan", "Calendar and notes"), segmented(["Calendar", "Notes"], sub, pick)]
-        return head + (build_calendar() if sub == 0 else build_notes())
+        subtitles = [
+            "English calendar & reminders",
+            "தமிழ் நாட்காட்டி • விரதங்கள்",
+            "Ideas, lists & notes",
+            "Cinema Petti • Watchlist corner",
+        ]
+        head = [
+            screen_title("Plan", subtitles[sub] if sub < len(subtitles) else "Plan"),
+            segmented(["Calendar", "Tamil", "Notes", "Cinema"], sub, pick),
+        ]
+        return head + [build_calendar, build_tamil_calendar, build_notes, build_cinema_petti][sub]()
+
+    def build_tamil_calendar():
+        yr, mo, sel_iso = state["tam_year"], state["tam_month"], state["tam_selected"]
+        today = datetime.date.today()
+        today_iso = today.isoformat()
+        try:
+            sel_date = datetime.date.fromisoformat(sel_iso)
+        except ValueError:
+            sel_date = today
+            sel_iso = today_iso
+
+        def shift(delta):
+            idx = yr * 12 + mo - 1 + delta
+            state["tam_year"], state["tam_month"] = idx // 12, idx % 12 + 1
+            refresh()
+
+        def go_today(_):
+            now = datetime.date.today()
+            state.update(tam_year=now.year, tam_month=now.month, tam_selected=now.isoformat())
+            refresh()
+
+        # Precompute Tamil info for every day in the displayed Gregorian month
+        num_days = calendar.monthrange(yr, mo)[1]
+        month_info = {day: tamil_date_info(datetime.date(yr, mo, day)) for day in range(1, num_days + 1)}
+        m_first = month_info[1]
+        m_last = month_info[num_days]
+        tamil_span = (
+            f"{m_first['month_ta']}"
+            if m_first["month_idx"] == m_last["month_idx"]
+            else f"{m_first['month_ta']} – {m_last['month_ta']}"
+        )
+
+        # Color legend: Pournami (#fbbf24), Amavasai (#94a3b8), Thiruvonam (#22d3ee)
+        POURNAMI_COL = "#fbbf24"
+        AMAVASAI_COL = "#cbd5e1"
+        THIRUVONAM_COL = "#22d3ee"
+
+        rows = [
+            ft.Row(
+                [ft.Text(d, size=10.5, color=MUTED, text_align=ft.TextAlign.CENTER, expand=True) for d in ("தி", "செ", "பு", "வி", "வெ", "ச", "ஞா")],
+                spacing=3,
+            )
+        ]
+        for week in calendar.monthcalendar(yr, mo):
+            cells = []
+            for d in week:
+                if d == 0:
+                    cells.append(ft.Container(expand=True, height=48))
+                else:
+                    iso = f"{yr:04d}-{mo:02d}-{d:02d}"
+                    info = month_info[d]
+                    is_sel = iso == sel_iso
+                    is_today = iso == today_iso
+                    dots = []
+                    if info["is_pournami"]:
+                        dots.append(ft.Container(width=6, height=6, border_radius=3, bgcolor=POURNAMI_COL))
+                    if info["is_amavasai"]:
+                        dots.append(ft.Container(width=6, height=6, border_radius=3, bgcolor=AMAVASAI_COL, border=ft.Border.all(1, "#0b111e")))
+                    if info["is_thiruvonam"]:
+                        dots.append(ft.Container(width=6, height=6, border_radius=3, bgcolor=THIRUVONAM_COL))
+                    bg = accent() if is_sel else (
+                        "#2a2208" if info["is_pournami"] else (
+                            "#092733" if info["is_thiruvonam"] else (
+                                "#1e2536" if info["is_amavasai"] else FIELD
+                            )
+                        )
+                    )
+                    cells.append(
+                        ft.Container(
+                            ft.Column(
+                                [
+                                    ft.Text(
+                                        str(d),
+                                        size=11.5,
+                                        weight=ft.FontWeight.BOLD if (is_sel or is_today or dots) else ft.FontWeight.NORMAL,
+                                        color="white" if is_sel else TEXT,
+                                    ),
+                                    ft.Text(str(info["day"]), size=9, color="#dbeafe" if is_sel else MUTED),
+                                    ft.Row(dots, spacing=2, alignment=ft.MainAxisAlignment.CENTER, height=6),
+                                ],
+                                spacing=1,
+                                alignment=ft.MainAxisAlignment.CENTER,
+                                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                            ),
+                            height=48,
+                            expand=True,
+                            border_radius=10,
+                            bgcolor=bg,
+                            border=ft.Border.all(1.5, accent()) if (is_today and not is_sel) else None,
+                            on_click=lambda _, x=iso: set_state("tam_selected", x),
+                        )
+                    )
+            rows.append(ft.Row(cells, spacing=3))
+
+        legend = ft.Row(
+            [
+                ft.Row([ft.Container(width=8, height=8, border_radius=4, bgcolor=POURNAMI_COL), ft.Text("பௌர்ணமி", size=10.5, color=MUTED)], spacing=4),
+                ft.Row([ft.Container(width=8, height=8, border_radius=4, bgcolor=AMAVASAI_COL), ft.Text("அமாவாசை", size=10.5, color=MUTED)], spacing=4),
+                ft.Row([ft.Container(width=8, height=8, border_radius=4, bgcolor=THIRUVONAM_COL), ft.Text("திருவோணம்", size=10.5, color=MUTED)], spacing=4),
+            ],
+            alignment=ft.MainAxisAlignment.SPACE_AROUND,
+        )
+
+        cal_card = card(
+            ft.Column(
+                [
+                    ft.Row(
+                        [
+                            icon_button(ft.Icons.CHEVRON_LEFT, lambda _: shift(-1)),
+                            ft.Column(
+                                [
+                                    ft.Text(f"{calendar.month_name[mo]} {yr}", size=15.5, weight=ft.FontWeight.BOLD, text_align=ft.TextAlign.CENTER),
+                                    ft.Text(f"{m_first['year_ta']}  •  {tamil_span}", size=11, color=accent(), text_align=ft.TextAlign.CENTER),
+                                ],
+                                spacing=0,
+                                expand=True,
+                                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                            ),
+                            ft.TextButton("Today", on_click=go_today),
+                            icon_button(ft.Icons.CHEVRON_RIGHT, lambda _: shift(1)),
+                        ],
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    *rows,
+                    legend,
+                ],
+                spacing=6,
+            ),
+            padding=12,
+        )
+
+        # Selected day detail card
+        sel_info = tamil_date_info(sel_date)
+        event_pills = [
+            pill(
+                f"{ta} ({en})",
+                POURNAMI_COL if en == "Pournami" else (THIRUVONAM_COL if "Thiruvona" in en else (AMAVASAI_COL if en == "Amavasai" else accent())),
+                CARD_ALT,
+            )
+            for ta, en in sel_info["events"]
+        ]
+        detail_card = card(
+            ft.Column(
+                [
+                    ft.Row(
+                        [
+                            ft.Column(
+                                [
+                                    ft.Text(f"{sel_info['month_ta']} {sel_info['day']}  •  {sel_info['year_ta']}", size=17, weight=ft.FontWeight.BOLD),
+                                    ft.Text(f"{sel_info['month_en']} {sel_info['day']}  •  {sel_info['weekday_ta']} ({sel_date.strftime('%d %b %Y')})", size=11.5, color=MUTED),
+                                ],
+                                spacing=2,
+                                expand=True,
+                            ),
+                            pill(sel_info["paksha_ta"], accent(), accent_soft()),
+                        ]
+                    ),
+                    *(
+                        [ft.Row(event_pills, wrap=True, spacing=6, run_spacing=6)]
+                        if event_pills
+                        else []
+                    ),
+                    ft.Divider(height=1, color=BORDER),
+                    ft.Column(
+                        [
+                            ft.Text("நல்ல நேரம் (Nalla Neram)", size=10.5, color=MUTED, weight=ft.FontWeight.W_600),
+                            ft.Row(
+                                [
+                                    ft.Column([ft.Text("காலை (AM)", size=9.5, color=MUTED), ft.Text(sel_info["nalla_am"], size=12.5, weight=ft.FontWeight.W_600, color=GOOD)], expand=True),
+                                    ft.Column([ft.Text("மாலை (PM)", size=9.5, color=MUTED), ft.Text(sel_info["nalla_pm"], size=12.5, weight=ft.FontWeight.W_600, color=GOOD)], expand=True),
+                                ],
+                                spacing=6,
+                            ),
+                        ],
+                        spacing=4,
+                    ),
+                    ft.Divider(height=1, color=BORDER),
+                    ft.Row(
+                        [
+                            ft.Column([ft.Text("ராகு காலம்", size=9.5, color=MUTED), ft.Text(sel_info["rahu"], size=11, weight=ft.FontWeight.W_600, color=BAD)], expand=True),
+                            ft.Column([ft.Text("எமகண்டம்", size=9.5, color=MUTED), ft.Text(sel_info["yama"], size=11, weight=ft.FontWeight.W_600, color=WARN)], expand=True),
+                            ft.Column([ft.Text("குளிகை", size=9.5, color=MUTED), ft.Text(sel_info["kuligai"], size=11, weight=ft.FontWeight.W_600, color=GOOD)], expand=True),
+                        ],
+                        spacing=4,
+                    ),
+                ],
+                spacing=10,
+            ),
+            padding=14,
+        )
+
+        # Monthly special viratham list (Pournami, Amavasai, Thiruvona Viratham)
+        special_rows = []
+        for day in range(1, num_days + 1):
+            info = month_info[day]
+            iso = f"{yr:04d}-{mo:02d}-{day:02d}"
+            labels = []
+            col = accent()
+            if info["is_pournami"]:
+                labels.append("பௌர்ணமி (Pournami)")
+                col = POURNAMI_COL
+            if info["is_amavasai"]:
+                labels.append("அமாவாசை (Amavasai)")
+                col = AMAVASAI_COL
+            if info["is_thiruvonam"]:
+                labels.append("திருவோண விரதம் (Thiruvonam)")
+                col = THIRUVONAM_COL
+            if labels:
+                special_rows.append(
+                    list_row(
+                        "  •  ".join(labels),
+                        f"{iso}  •  {info['month_ta']} {info['day']} ({info['weekday_ta']})",
+                        badge(ft.Icons.AUTO_AWESOME, col),
+                        on_click=lambda _, x=iso: set_state("tam_selected", x),
+                    )
+                )
+
+        return [
+            cal_card,
+            detail_card,
+            section("Pournami • Amavasai • Thiruvona Viratham"),
+            *(special_rows or [empty(ft.Icons.NIGHTS_STAY_OUTLINED, "No markers in this month.")]),
+        ]
+
+    def build_cinema_petti():
+        items = state["cinema_petti"]
+        flt = state["cinema_filter"]
+        q = (state["cinema_query"] or "").strip().lower()
+        statuses = ["Watchlist", "Watching", "Watched"]
+        status_colors = {"Watchlist": (WARN, "#3b2706"), "Watching": (accent(), accent_soft()), "Watched": (GOOD, "#66052e16")}
+
+        def open_item_editor(existing=None):
+            t_in = field("Title", value=existing.get("title", "") if existing else "")
+            type_dd = dropdown("Type", existing.get("type", "Movie") if existing else "Movie", ["Movie", "Series", "Anime", "Doc"], expand=True)
+            lang_dd = dropdown("Language", existing.get("language", "Tamil") if existing else "Tamil", ["Tamil", "English", "Malayalam", "Hindi", "Telugu", "Japanese", "Korean", "Other"], expand=True)
+            st_dd = dropdown("Status", existing.get("status", "Watchlist") if existing else "Watchlist", statuses, expand=True)
+            plat_dd = dropdown("Platform", existing.get("platform", "Theatre") if existing else "Theatre", ["Theatre", "Netflix", "Prime", "Hotstar", "SonyLIV", "Zee5", "Other"], expand=True)
+            rate_in = number_field("Rating (1–10)", value=str(existing.get("rating", "")) if existing and existing.get("rating") else "", expand=True)
+            prog_in = field("Progress (e.g. S2 E04)", value=existing.get("progress", "") if existing else "", expand=True)
+            poster_in = field("Poster URL or path (optional)", value=existing.get("poster", "") if existing else "")
+            note_in = field("Notes / Review", value=existing.get("notes", "") if existing else "", multiline=True, min_lines=2, max_lines=4)
+
+            def picked_poster(path):
+                poster_in.value = path
+
+            def save_item(_):
+                title = (t_in.value or "").strip()
+                if not title:
+                    toast("Enter a movie or show title", error=True)
+                    return
+                rating = ""
+                raw_r = (rate_in.value or "").strip()
+                if raw_r:
+                    try:
+                        rv = float(raw_r)
+                        if 0 < rv <= 10:
+                            rating = round(rv, 1)
+                        else:
+                            raise ValueError
+                    except ValueError:
+                        toast("Rating must be between 1 and 10", error=True)
+                        return
+                entry = {
+                    "id": existing["id"] if existing else new_id(),
+                    "title": title,
+                    "type": type_dd.value or "Movie",
+                    "language": lang_dd.value or "Tamil",
+                    "status": st_dd.value or "Watchlist",
+                    "platform": plat_dd.value or "Other",
+                    "rating": rating,
+                    "progress": (prog_in.value or "").strip(),
+                    "poster": (poster_in.value or "").strip(),
+                    "notes": (note_in.value or "").strip(),
+                    "updated": datetime.date.today().isoformat(),
+                }
+                if existing:
+                    idx = next((i for i, x in enumerate(items) if x["id"] == existing["id"]), None)
+                    if idx is not None:
+                        items[idx] = entry
+                else:
+                    items.insert(0, entry)
+                save("cinema_petti")
+                close(dlg)
+                refresh()
+                toast("Saved to Cinema Petti")
+
+            dlg = dialog(
+                "Edit Watch" if existing else "Add to Cinema Petti",
+                [
+                    t_in,
+                    ft.Row([type_dd, lang_dd], spacing=6),
+                    ft.Row([st_dd, plat_dd], spacing=6),
+                    ft.Row([rate_in, prog_in], spacing=6),
+                    poster_in,
+                    picker_button("Pick Poster", picked_poster, ["png", "jpg", "jpeg", "webp"], ft.Icons.IMAGE_OUTLINED),
+                    note_in,
+                ],
+                [ft.TextButton("Cancel", on_click=lambda _: close(dlg)), primary("Save", save_item)],
+            )
+
+        def cycle_status(item):
+            cur = item.get("status", "Watchlist")
+            nxt = statuses[(statuses.index(cur) + 1) % len(statuses)] if cur in statuses else "Watchlist"
+            item["status"] = nxt
+            save("cinema_petti")
+            refresh()
+            toast(f"{item['title']} → {nxt}")
+
+        def pick_tonight(_):
+            pool = [x for x in items if x.get("status", "Watchlist") != "Watched"]
+            if not pool:
+                toast("Add unwatched movies/series first!", error=True)
+                return
+            choice = secrets.choice(pool)
+            dlg = dialog(
+                "Tonight's Pick",
+                [
+                    ft.Row(
+                        [
+                            pill(choice.get("type", "Movie"), accent(), accent_soft()),
+                            pill(choice.get("language", ""), TEXT, CARD_ALT),
+                            pill(choice.get("platform", ""), GOOD, "#66052e16"),
+                        ],
+                        spacing=6,
+                        wrap=True,
+                    ),
+                    ft.Text(choice.get("title", ""), size=20, weight=ft.FontWeight.BOLD),
+                    ft.Text(choice.get("notes") or "Grab some popcorn and enjoy!", size=13, color=MUTED),
+                ],
+                [ft.TextButton("Close", on_click=lambda _: close(dlg)), primary("Pick another", lambda _: (close(dlg), pick_tonight(None)))],
+            )
+
+        counts = {s: sum(1 for x in items if x.get("status") == s) for s in statuses}
+        summary = card(
+            ft.Row(
+                [
+                    ft.Column([ft.Text("WATCHLIST", size=9.5, color=MUTED, weight=ft.FontWeight.BOLD), ft.Text(str(counts["Watchlist"]), size=20, weight=ft.FontWeight.BOLD, color=WARN)], expand=True, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+                    ft.Column([ft.Text("WATCHING", size=9.5, color=MUTED, weight=ft.FontWeight.BOLD), ft.Text(str(counts["Watching"]), size=20, weight=ft.FontWeight.BOLD, color=accent())], expand=True, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+                    ft.Column([ft.Text("WATCHED", size=9.5, color=MUTED, weight=ft.FontWeight.BOLD), ft.Text(str(counts["Watched"]), size=20, weight=ft.FontWeight.BOLD, color=GOOD)], expand=True, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+                ]
+            ),
+            padding=12,
+        )
+
+        search_in = field("Search Cinema Petti", value=state["cinema_query"], prefix_icon=ft.Icons.SEARCH, expand=True)
+        search_in.on_submit = lambda e: set_state("cinema_query", e.control.value or "")
+
+        flt_labels = ["All", *statuses]
+        flt_bar = segmented(flt_labels, flt_labels.index(flt) if flt in flt_labels else 0, lambda i: set_state("cinema_filter", flt_labels[i]))
+
+        shown = [
+            x
+            for x in items
+            if (flt == "All" or x.get("status") == flt)
+            and (not q or q in f"{x.get('title', '')} {x.get('language', '')} {x.get('platform', '')} {x.get('notes', '')}".lower())
+        ]
+
+        cards_out = []
+        for x in shown:
+            st = x.get("status", "Watchlist")
+            fg, bg = status_colors.get(st, (MUTED, CARD_ALT))
+            meta_parts = [x.get("type", "Movie"), x.get("language", "")]
+            if x.get("platform"):
+                meta_parts.append(x["platform"])
+            if x.get("progress"):
+                meta_parts.append(x["progress"])
+            poster = x.get("poster", "")
+            has_poster = bool(poster and (poster.startswith("http") or os.path.isfile(poster)))
+            lead = (
+                ft.Container(
+                    ft.Image(src=poster, width=42, height=58, fit=ft.BoxFit.COVER, border_radius=8),
+                    width=42,
+                    height=58,
+                    border_radius=8,
+                    clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                )
+                if has_poster
+                else badge(ft.Icons.MOVIE_OUTLINED if x.get("type") == "Movie" else ft.Icons.TV, fg)
+            )
+            rating_txt = f"★ {x['rating']}" if x.get("rating") else ""
+            cards_out.append(
+                card(
+                    ft.Row(
+                        [
+                            lead,
+                            ft.Column(
+                                [
+                                    ft.Row(
+                                        [
+                                            ft.Text(x.get("title", ""), size=14, weight=ft.FontWeight.W_600, expand=True, max_lines=1),
+                                            *([ft.Text(rating_txt, size=11.5, weight=ft.FontWeight.BOLD, color=WARN)] if rating_txt else []),
+                                        ],
+                                        spacing=6,
+                                    ),
+                                    ft.Text(" • ".join(p for p in meta_parts if p), size=11, color=MUTED, max_lines=1),
+                                    ft.Row(
+                                        [
+                                            ft.Container(
+                                                pill(st, fg, bg),
+                                                on_click=lambda _, item=x: cycle_status(item),
+                                            ),
+                                            *([ft.Text(x["notes"], size=10.5, color=MUTED, expand=True, max_lines=1)] if x.get("notes") else []),
+                                        ],
+                                        spacing=6,
+                                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                    ),
+                                ],
+                                spacing=4,
+                                expand=True,
+                            ),
+                            delete_button("cinema_petti", x, "Item"),
+                        ],
+                        spacing=10,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    padding=10,
+                    radius=14,
+                    on_click=lambda _, item=x: open_item_editor(item),
+                )
+            )
+
+        return [
+            summary,
+            ft.Row(
+                [
+                    primary("Add Watch", lambda _: open_item_editor(), ft.Icons.ADD, expand=True),
+                    secondary("Pick Tonight", pick_tonight, ft.Icons.CASINO_OUTLINED, expand=True),
+                ],
+                spacing=8,
+            ),
+            ft.Row([search_in]),
+            flt_bar,
+            *(cards_out or [empty(ft.Icons.THEATERS_OUTLINED, "Cinema Petti is empty. Add your favorite movies, series or anime!")]),
+        ]
 
     def build_calendar():
         yr, mo, sel = state["cal_year"], state["cal_month"], state["cal_selected"]
@@ -2605,6 +3649,8 @@ def main(page: ft.Page):
                             ft.Text("It locks again when you leave this tab.", size=12, color=MUTED),
                             pin_in,
                             primary("Unlock", unlock, width=lock_w),
+                            ft.Container(height=16),
+                            ft.Text("KNEST  •  Crafted by Kirthik", size=11, color="#556580"),
                         ],
                         horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                         spacing=14,
@@ -2976,7 +4022,7 @@ def main(page: ft.Page):
     def refresh():
         """Rebuild the current screen. Scroll position is kept if the screen is the same."""
         tab = state["tab"]
-        sub = {1: (state["tools_sub"], state["pdf_lab_sub"]), 2: (state["notes_sub"], state["editing_note_id"] is None), 4: (state["vault_sub"], state["pdf_cwd"], vault_open())}.get(tab)
+        sub = {1: (state["tools_sub"], state["pdf_lab_sub"], state["calc_mode"]), 2: (state["notes_sub"], state["editing_note_id"] is None), 4: (state["vault_sub"], state["pdf_cwd"], vault_open())}.get(tab)
         live.clear()
         controls = builders[tab]() + [ft.Container(height=90)]
         if view["key"] != (tab, sub):
@@ -3001,9 +4047,68 @@ def main(page: ft.Page):
         padding=ft.Padding.symmetric(horizontal=8, vertical=7),
         shadow=ft.BoxShadow(blur_radius=22, color="#aa000000", offset=ft.Offset(0, 8)),
     )
+    # -------------------- OPENING SPLASH ANIMATION --------------------
+    splash_logo = ft.Container(
+        ft.Image(
+            src="icon.png",
+            width=96,
+            height=96,
+            fit=ft.BoxFit.COVER,
+            error_content=ft.Icon(ft.Icons.AUTO_AWESOME, size=48, color=accent()),
+        ),
+        width=96,
+        height=96,
+        border_radius=26,
+        clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+        border=ft.Border.all(1.5, "#2b426b"),
+        shadow=ft.BoxShadow(blur_radius=34, spread_radius=2, color="#663b82f6"),
+        scale=0.82,
+        opacity=0.0,
+        animate_scale=ft.Animation(520, ft.AnimationCurve.EASE_OUT_BACK),
+        animate_opacity=ft.Animation(420, ft.AnimationCurve.EASE_OUT),
+    )
+    splash_text = ft.Column(
+        [
+            ft.Text("KNEST", size=30, weight=ft.FontWeight.W_800, color="white"),
+            ft.Text("Crafted by Kirthik", size=12.5, color=MUTED, weight=ft.FontWeight.W_500),
+        ],
+        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+        spacing=4,
+        opacity=0.0,
+        animate_opacity=ft.Animation(460, ft.AnimationCurve.EASE_OUT),
+    )
+    splash_overlay = ft.Container(
+        ft.Column(
+            [splash_logo, ft.Container(height=14), splash_text],
+            alignment=ft.MainAxisAlignment.CENTER,
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+        ),
+        bgcolor="#070B14",
+        alignment=ft.Alignment(0, 0),
+        expand=True,
+        opacity=1.0,
+        animate_opacity=ft.Animation(380, ft.AnimationCurve.EASE_IN_OUT),
+    )
+
+    async def play_splash():
+        try:
+            await asyncio.sleep(0.08)
+            splash_logo.scale = 1.0
+            splash_logo.opacity = 1.0
+            splash_text.opacity = 1.0
+            page.update()
+            await asyncio.sleep(1.05)
+            splash_overlay.opacity = 0.0
+            page.update()
+            await asyncio.sleep(0.42)
+            splash_overlay.visible = False
+            page.update()
+        except Exception:
+            pass
+
     page.add(
         ft.SafeArea(
-            ft.Stack([content, ft.Container(nav, left=14, right=14, bottom=12)], expand=True),
+            ft.Stack([content, ft.Container(nav, left=14, right=14, bottom=12), splash_overlay], expand=True),
             avoid_intrusions_left=True,
             avoid_intrusions_top=True,
             avoid_intrusions_right=True,
@@ -3026,6 +4131,7 @@ def main(page: ft.Page):
         store.put(trash=[])
 
     refresh()
+    page.run_task(play_splash)
     page.run_task(clock_task)
     if store.warning:
         toast(store.warning, error=True)
