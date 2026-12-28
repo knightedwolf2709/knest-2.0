@@ -30,10 +30,16 @@ jobs:
           build-number: ${{ github.run_number }}
           archive-output: false
 
+      - name: Collect APK
+        run: |
+          mkdir -p dist-apk
+          find . -maxdepth 6 -name "*.apk" -exec cp -v {} dist-apk/ \;
+          ls -lh dist-apk/
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: KNEST-APK
-          path: ${{ steps.build.outputs.output-dir }}/*.apk
+          name: knest-APK
+          path: dist-apk/*.apk
           if-no-files-found: error
           retention-days: 30
