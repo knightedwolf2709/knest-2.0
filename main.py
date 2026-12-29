@@ -12,12 +12,18 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import string
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 
@@ -879,6 +885,310 @@ def images_to_pdf_file(
 
 
 # ============================================================
+#  LAPTOP <-> PHONE LOCAL WI-FI SYNC & FILE DROP
+# ============================================================
+SYNC_SAFE_KEYS = ("notes", "reminders", "transactions", "tickets", "pdf_links", "photos", "cinema_petti")
+SYNC_VAULT_KEYS = ("docs", "passwords")
+SYNC_MAX_UPLOAD = 100 * 1024 * 1024  # 100 MB safety cap
+
+
+def get_lan_ip() -> str:
+    """Return this device's primary local Wi-Fi/LAN IPv4 address."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        return sock.getsockname()[0]
+    except OSError:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except OSError:
+            return "127.0.0.1"
+    finally:
+        sock.close()
+
+
+def _safe_drop_name(raw_name: str) -> str:
+    base = os.path.basename((raw_name or "file").strip())
+    clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", base).strip(" .")
+    return clean or "shared_file"
+
+
+def _item_key(item: dict) -> str:
+    if isinstance(item, dict) and item.get("id"):
+        return str(item["id"])
+    return hashlib.sha1(json.dumps(item, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+
+
+def _item_stamp(item: dict) -> str:
+    if not isinstance(item, dict):
+        return ""
+    return str(item.get("updated") or item.get("date") or "")
+
+
+def merge_sync_data(local_data: dict, remote_data: dict, include_vault: bool = False) -> tuple[dict, dict]:
+    """Non-destructive ID-based merge of KNEST collections.
+
+    Returns (merged_dict, added_counts_dict).
+    """
+    keys = list(SYNC_SAFE_KEYS) + (list(SYNC_VAULT_KEYS) if include_vault else [])
+    merged = {}
+    added = {}
+    for key in keys:
+        loc_list = [x for x in (local_data.get(key) or []) if isinstance(x, dict)]
+        rem_list = [x for x in (remote_data.get(key) or []) if isinstance(x, dict)]
+        by_id: dict[str, dict] = {}
+        order: list[str] = []
+        for item in loc_list:
+            k = _item_key(item)
+            if k not in by_id:
+                order.append(k)
+            by_id[k] = dict(item)
+        new_count = 0
+        for item in rem_list:
+            k = _item_key(item)
+            if k not in by_id:
+                order.append(k)
+                by_id[k] = dict(item)
+                new_count += 1
+            else:
+                if _item_stamp(item) > _item_stamp(by_id[k]):
+                    by_id[k] = dict(item)
+        merged[key] = [by_id[k] for k in order]
+        if new_count:
+            added[key] = new_count
+
+    loc_folders = list(local_data.get("pdf_folders") or [])
+    rem_folders = list(remote_data.get("pdf_folders") or [])
+    merged["pdf_folders"] = sorted({str(f) for f in (loc_folders + rem_folders) if f}, key=str.lower)
+    new_folders = len(merged["pdf_folders"]) - len(set(loc_folders))
+    if new_folders > 0:
+        added["pdf_folders"] = new_folders
+    return merged, added
+
+
+class KnestSyncServer:
+    """Thread-safe local Wi-Fi HTTP sync & file-drop server (PIN-protected)."""
+
+    def __init__(self, get_snapshot, apply_merge, drops_dir: str, on_event=None):
+        self.get_snapshot = get_snapshot
+        self.apply_merge = apply_merge
+        self.drops_dir = drops_dir
+        self.on_event = on_event
+        self.lock = threading.Lock()
+        self.httpd: ThreadingHTTPServer | None = None
+        self.thread: threading.Thread | None = None
+        self.ip = "127.0.0.1"
+        self.port = 8765
+        self.pin = ""
+        self.allow_vault = False
+        self.last_sync = ""
+        self.received_files: list[str] = []
+
+    @property
+    def running(self) -> bool:
+        return self.httpd is not None
+
+    @property
+    def address(self) -> str:
+        return f"{self.ip}:{self.port}"
+
+    def start(self, preferred_port: int = 8765) -> str:
+        if self.running:
+            return self.address
+        os.makedirs(self.drops_dir, exist_ok=True)
+        self.ip = get_lan_ip()
+        self.pin = f"{secrets.randbelow(900000) + 100000}"
+        server_ref = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return  # keep console clean
+
+            def _send_json(self, code: int, obj: dict):
+                raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _check_pin(self) -> bool:
+                given = (self.headers.get("X-Knest-Pin") or "").strip()
+                if not given or not hmac.compare_digest(given, server_ref.pin):
+                    self._send_json(401, {"ok": False, "error": "Invalid pairing PIN"})
+                    return False
+                return True
+
+            def do_GET(self):
+                if not self._check_pin():
+                    return
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/api/ping":
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "app": "KNEST",
+                            "host": socket.gethostname(),
+                            "allow_vault": server_ref.allow_vault,
+                            "time": datetime.datetime.now().strftime("%I:%M %p"),
+                        },
+                    )
+                    return
+                if parsed.path == "/api/sync":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    want_vault = (qs.get("vault", ["0"])[0] == "1") and server_ref.allow_vault
+                    with server_ref.lock:
+                        snap = server_ref.get_snapshot(want_vault)
+                    self._send_json(200, {"ok": True, "include_vault": want_vault, "data": snap})
+                    return
+                if parsed.path == "/api/drops":
+                    os.makedirs(server_ref.drops_dir, exist_ok=True)
+                    files = []
+                    for fn in sorted(os.listdir(server_ref.drops_dir), key=str.lower):
+                        fp = os.path.join(server_ref.drops_dir, fn)
+                        if os.path.isfile(fp):
+                            files.append({"name": fn, "size": os.path.getsize(fp)})
+                    self._send_json(200, {"ok": True, "files": files})
+                    return
+                if parsed.path.startswith("/api/drop/"):
+                    fname = _safe_drop_name(urllib.parse.unquote(parsed.path[len("/api/drop/"):]))
+                    fp = os.path.join(server_ref.drops_dir, fname)
+                    if not os.path.isfile(fp):
+                        self._send_json(404, {"ok": False, "error": "File not found"})
+                        return
+                    with open(fp, "rb") as f:
+                        data = f.read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self._send_json(404, {"ok": False, "error": "Unknown endpoint"})
+
+            def do_POST(self):
+                if not self._check_pin():
+                    return
+                parsed = urllib.parse.urlparse(self.path)
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    length = 0
+                if length < 0 or length > SYNC_MAX_UPLOAD:
+                    self._send_json(413, {"ok": False, "error": "Payload too large (max 100 MB)"})
+                    return
+
+                if parsed.path == "/api/sync":
+                    raw = self.rfile.read(length) if length else b"{}"
+                    try:
+                        body = json.loads(raw.decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        self._send_json(400, {"ok": False, "error": "Invalid JSON"})
+                        return
+                    remote_data = body.get("data") if isinstance(body, dict) else None
+                    if not isinstance(remote_data, dict):
+                        self._send_json(400, {"ok": False, "error": "Missing data object"})
+                        return
+                    use_vault = bool(body.get("include_vault")) and server_ref.allow_vault
+                    with server_ref.lock:
+                        merged, added = server_ref.apply_merge(remote_data, use_vault)
+                        server_ref.last_sync = datetime.datetime.now().strftime("%I:%M:%S %p")
+                    if server_ref.on_event:
+                        server_ref.on_event("sync", added)
+                    self._send_json(200, {"ok": True, "include_vault": use_vault, "data": merged, "added": added})
+                    return
+
+                if parsed.path == "/api/upload":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    raw_name = _safe_drop_name(qs.get("name", ["shared_file"])[0])
+                    stem, ext = os.path.splitext(raw_name)
+                    dest = unique_out_path(Path(server_ref.drops_dir), stem, ext or ".bin")
+                    os.makedirs(server_ref.drops_dir, exist_ok=True)
+                    remaining = length
+                    with open(dest, "wb") as f:
+                        while remaining > 0:
+                            chunk = self.rfile.read(min(65536, remaining))
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            remaining -= len(chunk)
+                    server_ref.received_files.insert(0, dest.name)
+                    if server_ref.on_event:
+                        server_ref.on_event("file", dest.name)
+                    self._send_json(200, {"ok": True, "saved": dest.name, "size": dest.stat().st_size})
+                    return
+
+                self._send_json(404, {"ok": False, "error": "Unknown endpoint"})
+
+        try:
+            self.httpd = ThreadingHTTPServer(("0.0.0.0", preferred_port), Handler)
+        except OSError:
+            self.httpd = ThreadingHTTPServer(("0.0.0.0", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        return self.address
+
+    def stop(self):
+        if self.httpd is not None:
+            try:
+                self.httpd.shutdown()
+                self.httpd.server_close()
+            except Exception:
+                pass
+            self.httpd = None
+            self.thread = None
+            self.pin = ""
+
+
+def _normalize_host(raw: str) -> str:
+    s = (raw or "").strip().rstrip("/")
+    if not s:
+        return ""
+    if s.startswith("http://") or s.startswith("https://"):
+        base = s
+    else:
+        base = f"http://{s}"
+    if ":" not in base.split("//", 1)[1]:
+        base += ":8765"
+    return base
+
+
+def sync_http_request(host: str, pin: str, method: str, path: str, data: bytes | None = None, content_type: str = "application/json", timeout: float = 12.0) -> tuple[int, bytes]:
+    url = _normalize_host(host) + path
+    headers = {"X-Knest-Pin": (pin or "").strip()}
+    if data is not None:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as ex:
+        return ex.code, ex.read()
+
+
+def format_sync_summary(added: dict) -> str:
+    if not added:
+        return "Already up to date!"
+    labels = {
+        "notes": "note",
+        "reminders": "rem",
+        "transactions": "tx",
+        "tickets": "ticket",
+        "pdf_links": "PDF",
+        "pdf_folders": "folder",
+        "photos": "photo",
+        "cinema_petti": "cinema",
+        "docs": "ID",
+        "passwords": "login",
+    }
+    parts = [f"+{v} {labels.get(k, k)}" for k, v in added.items() if v > 0]
+    return "Synced: " + ", ".join(parts)
+
+
+# ============================================================
 #  STORAGE
 # ============================================================
 DATA_NAME = "hub_mobile_data.json"
@@ -1057,6 +1367,11 @@ def main(page: ft.Page):
         "img2pdf_quality": 82,
         "img2pdf_busy": False,
         "img2pdf_result": None,
+        # Laptop <-> Phone Sync state
+        "sync_last_host": store.get("sync_last_host", ""),
+        "sync_tab": 1 if page.platform in (ft.PagePlatform.ANDROID, ft.PagePlatform.IOS) else 0,
+        "sync_include_vault": False,
+        "sync_last_status": "",
     }
     live = {}  # controls refreshed by the clock task
 
@@ -1511,6 +1826,346 @@ def main(page: ft.Page):
         )
 
     # ========================================================
+    #  LAPTOP <-> PHONE SYNC (LOCAL WI-FI)
+    # ========================================================
+    def sync_drops_dir() -> str:
+        if is_mobile():
+            d = os.path.join(store.files_dir, "drops")
+        else:
+            dl = os.path.join(os.path.expanduser("~"), "Downloads")
+            d = os.path.join(dl, "KNEST_Drops") if os.path.isdir(dl) else os.path.join(store.root, "KNEST_Drops")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _sync_snapshot(include_vault: bool) -> dict:
+        keys = list(SYNC_SAFE_KEYS) + (list(SYNC_VAULT_KEYS) if (include_vault and vault_open()) else [])
+        snap = {k: state[k] for k in keys}
+        snap["pdf_folders"] = list(state["pdf_folders"])
+        return snap
+
+    def _sync_apply_merge(remote_data: dict, include_vault: bool):
+        use_vault = bool(include_vault) and vault_open()
+        merged, added = merge_sync_data(_sync_snapshot(use_vault), remote_data, use_vault)
+        for k, v in merged.items():
+            state[k] = v
+        save(*merged.keys())
+        return _sync_snapshot(use_vault), added
+
+    sync_events = []
+
+    def _on_sync_event(kind: str, info):
+        sync_events.append((kind, info))
+
+    sync_server = KnestSyncServer(_sync_snapshot, _sync_apply_merge, sync_drops_dir(), on_event=_on_sync_event)
+
+    async def sync_event_watcher():
+        while True:
+            await asyncio.sleep(0.5)
+            if sync_events:
+                batch = list(sync_events)
+                sync_events.clear()
+                try:
+                    for kind, info in batch:
+                        if kind == "sync":
+                            state["sync_last_status"] = format_sync_summary(info)
+                            toast(f"Phone synced — {state['sync_last_status']}")
+                        elif kind == "file":
+                            toast(f"Received from phone: {info}")
+                    refresh()
+                except Exception:
+                    return
+
+    def open_sync(_=None):
+        status_txt = ft.Text(state["sync_last_status"] or "Connect both devices to the same Wi-Fi or hotspot.", size=11.5, color=MUTED)
+        host_in = field("Laptop IP:Port", value=state["sync_last_host"], hint_text="e.g. 192.168.1.12:8765")
+        pin_in = field("6-digit Pairing PIN", keyboard_type=ft.KeyboardType.NUMBER)
+        drops_col = ft.Column(spacing=6)
+        body_col = ft.Column(spacing=10, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+
+        def rebuild_sync_body():
+            s_tab = state["sync_tab"]
+            tab_bar = segmented(["Host (Laptop)", "Connect (Phone)"], s_tab, lambda i: (state.__setitem__("sync_tab", i), rebuild_sync_body(), page.update()))
+            controls = [tab_bar]
+
+            if s_tab == 0:
+                running = sync_server.running
+
+                def toggle_server(_):
+                    if sync_server.running:
+                        sync_server.stop()
+                        toast("Sync server stopped")
+                    else:
+                        sync_server.allow_vault = bool(state["sync_include_vault"]) and vault_open()
+                        addr = sync_server.start()
+                        toast(f"Sync running on {addr}")
+                    rebuild_sync_body()
+                    page.update()
+
+                def on_vault_sw(e):
+                    val = bool(e.control.value)
+                    if val and not vault_open():
+                        e.control.value = False
+                        toast("Unlock the Vault first to allow Vault sync", error=True)
+                        page.update()
+                        return
+                    state["sync_include_vault"] = val
+                    sync_server.allow_vault = val
+
+                def add_drop_file(path):
+                    if not path or not os.path.isfile(path):
+                        return
+                    dd = sync_drops_dir()
+                    stem, ext = os.path.splitext(_safe_drop_name(os.path.basename(path)))
+                    dest = unique_out_path(Path(dd), stem, ext)
+                    try:
+                        shutil.copy2(path, dest)
+                        toast(f"Added '{dest.name}' to share")
+                    except OSError as ex:
+                        toast(f"Could not share file: {ex}", error=True)
+                    rebuild_sync_body()
+                    page.update()
+
+                controls.append(
+                    primary(
+                        "Stop Sync Server" if running else "Start Sync Server",
+                        toggle_server,
+                        ft.Icons.STOP_CIRCLE_OUTLINED if running else ft.Icons.WIFI_TETHERING,
+                    )
+                )
+                if running:
+                    controls.append(
+                        card(
+                            ft.Column(
+                                [
+                                    ft.Row([pill("LIVE", GOOD, "#66052e16"), ft.Text(f"Port {sync_server.port}", size=11, color=MUTED), ft.Container(expand=True), ft.Text(sync_server.last_sync or "Waiting...", size=10.5, color=MUTED)]),
+                                    ft.Row([ft.Column([ft.Text("ADDRESS", size=9.5, color=MUTED, weight=ft.FontWeight.BOLD), ft.Text(sync_server.address, size=16, weight=ft.FontWeight.BOLD, color=accent(), selectable=True)], expand=True), copy_button(sync_server.address, "Address")]),
+                                    ft.Row([ft.Column([ft.Text("PAIRING PIN", size=9.5, color=MUTED, weight=ft.FontWeight.BOLD), ft.Text(sync_server.pin, size=24, weight=ft.FontWeight.BOLD, color=TEXT, selectable=True)], expand=True), copy_button(sync_server.pin, "PIN")]),
+                                ],
+                                spacing=8,
+                            ),
+                            padding=12,
+                        )
+                    )
+                controls.append(
+                    ft.Switch(
+                        label="Allow Vault IDs & Logins sync",
+                        value=state["sync_include_vault"] and vault_open(),
+                        active_color=accent(),
+                        on_change=on_vault_sw,
+                    )
+                )
+                dd = sync_drops_dir()
+                drop_files = []
+                if os.path.isdir(dd):
+                    for fn in sorted(os.listdir(dd), key=str.lower)[:10]:
+                        fp = os.path.join(dd, fn)
+                        if os.path.isfile(fp):
+                            drop_files.append(
+                                list_row(
+                                    fn,
+                                    format_bytes(os.path.getsize(fp)),
+                                    badge(ft.Icons.INSERT_DRIVE_FILE_OUTLINED, accent()),
+                                    actions=[open_button(fp)],
+                                )
+                            )
+                controls.append(section(f"Shared Folder ({os.path.basename(dd)})", ft.TextButton("Add file", on_click=lambda _: page.run_task(pick_file, add_drop_file, ["pdf", "png", "jpg", "jpeg", "webp", "txt", "json"]))))
+                controls.extend(drop_files or [ft.Text("No files dropped yet. Files sent from your phone appear here.", size=11.5, color=MUTED)])
+            else:
+                def on_inc_vault(e):
+                    val = bool(e.control.value)
+                    if val and not vault_open():
+                        e.control.value = False
+                        toast("Unlock the Vault first to include IDs & Logins", error=True)
+                        page.update()
+                        return
+                    state["sync_include_vault"] = val
+
+                def save_host():
+                    h = (host_in.value or "").strip()
+                    if h:
+                        state["sync_last_host"] = h
+                        store.put(sync_last_host=h)
+
+                async def do_ping():
+                    h, p = (host_in.value or "").strip(), (pin_in.value or "").strip()
+                    if not (h and p):
+                        toast("Enter IP:Port and 6-digit PIN", error=True)
+                        return
+                    status_txt.value = "Checking connection..."
+                    page.update()
+                    try:
+                        code, raw = await asyncio.to_thread(sync_http_request, h, p, "GET", "/api/ping")
+                        info = json.loads(raw.decode("utf-8"))
+                        if code == 200 and info.get("ok"):
+                            save_host()
+                            v_note = "Vault sync enabled" if info.get("allow_vault") else "Vault sync off on host"
+                            status_txt.value = f"Connected to {info.get('host', 'Laptop')} ({v_note})"
+                            toast("Connected!")
+                        else:
+                            status_txt.value = info.get("error", f"Error {code}")
+                            toast(status_txt.value, error=True)
+                    except Exception as ex:
+                        status_txt.value = f"Could not reach laptop: {ex}"
+                        toast("Connection failed — check Wi-Fi & IP", error=True)
+                    page.update()
+
+                async def do_sync():
+                    h, p = (host_in.value or "").strip(), (pin_in.value or "").strip()
+                    if not (h and p):
+                        toast("Enter IP:Port and 6-digit PIN", error=True)
+                        return
+                    inc_v = bool(state["sync_include_vault"]) and vault_open()
+                    status_txt.value = "Syncing data both ways..."
+                    page.update()
+                    try:
+                        local_snap = _sync_snapshot(inc_v)
+                        body = json.dumps({"include_vault": inc_v, "data": local_snap}, ensure_ascii=False).encode("utf-8")
+                        code, raw = await asyncio.to_thread(sync_http_request, h, p, "POST", "/api/sync", body)
+                        res = json.loads(raw.decode("utf-8"))
+                        if code == 200 and res.get("ok"):
+                            save_host()
+                            merged, added = merge_sync_data(local_snap, res["data"], bool(res.get("include_vault")) and vault_open())
+                            for k, v in merged.items():
+                                state[k] = v
+                            save(*merged.keys())
+                            msg = format_sync_summary(added)
+                            state["sync_last_status"] = msg
+                            status_txt.value = msg
+                            refresh()
+                            toast(msg)
+                        else:
+                            status_txt.value = res.get("error", f"Error {code}")
+                            toast(status_txt.value, error=True)
+                    except Exception as ex:
+                        status_txt.value = f"Sync failed: {ex}"
+                        toast("Sync failed — check Wi-Fi & firewall", error=True)
+                    page.update()
+
+                async def send_file(path):
+                    h, p = (host_in.value or "").strip(), (pin_in.value or "").strip()
+                    if not (h and p):
+                        toast("Enter IP:Port and 6-digit PIN first", error=True)
+                        return
+                    if not path or not os.path.isfile(path):
+                        return
+                    status_txt.value = f"Sending {os.path.basename(path)}..."
+                    page.update()
+                    try:
+                        with open(path, "rb") as f:
+                            payload = f.read()
+                        qname = urllib.parse.quote(os.path.basename(path))
+                        code, raw = await asyncio.to_thread(
+                            sync_http_request, h, p, "POST", f"/api/upload?name={qname}", payload, "application/octet-stream", 45.0
+                        )
+                        res = json.loads(raw.decode("utf-8"))
+                        if code == 200 and res.get("ok"):
+                            save_host()
+                            status_txt.value = f"Sent '{res.get('saved')}' ({format_bytes(res.get('size', 0))}) to laptop!"
+                            toast("File sent to laptop!")
+                        else:
+                            status_txt.value = res.get("error", f"Error {code}")
+                            toast(status_txt.value, error=True)
+                    except Exception as ex:
+                        status_txt.value = f"Send failed: {ex}"
+                        toast("File send failed", error=True)
+                    page.update()
+
+                async def pull_file(fname):
+                    h, p = (host_in.value or "").strip(), (pin_in.value or "").strip()
+                    status_txt.value = f"Downloading {fname}..."
+                    page.update()
+                    try:
+                        qname = urllib.parse.quote(fname)
+                        code, payload = await asyncio.to_thread(sync_http_request, h, p, "GET", f"/api/drop/{qname}", None, "application/octet-stream", 45.0)
+                        if code == 200:
+                            stem, ext = os.path.splitext(_safe_drop_name(fname))
+                            dest = unique_out_path(Path(sync_drops_dir()), stem, ext)
+                            with open(dest, "wb") as f:
+                                f.write(payload)
+                            status_txt.value = f"Downloaded '{dest.name}'!"
+                            toast(f"Saved '{dest.name}'")
+                            if fname.lower().endswith(".pdf"):
+                                save_pdf_to_library(str(dest))
+                            elif fname.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+                                state["photos"].insert(0, {"id": new_id(), "title": stem, "path": str(dest)})
+                                save("photos")
+                            refresh()
+                        else:
+                            status_txt.value = f"Download failed ({code})"
+                    except Exception as ex:
+                        status_txt.value = f"Download error: {ex}"
+                    page.update()
+
+                async def list_laptop_files():
+                    h, p = (host_in.value or "").strip(), (pin_in.value or "").strip()
+                    if not (h and p):
+                        toast("Enter IP:Port and 6-digit PIN", error=True)
+                        return
+                    drops_col.controls.clear()
+                    try:
+                        code, raw = await asyncio.to_thread(sync_http_request, h, p, "GET", "/api/drops")
+                        res = json.loads(raw.decode("utf-8"))
+                        if code == 200 and res.get("ok"):
+                            save_host()
+                            files = res.get("files") or []
+                            if not files:
+                                drops_col.controls.append(ft.Text("No files in laptop's KNEST_Drops folder.", size=11.5, color=MUTED))
+                            for fobj in files:
+                                fn = fobj["name"]
+                                drops_col.controls.append(
+                                    list_row(
+                                        fn,
+                                        format_bytes(fobj.get("size", 0)),
+                                        badge(ft.Icons.FILE_DOWNLOAD_OUTLINED, accent()),
+                                        actions=[icon_button(ft.Icons.DOWNLOAD, lambda _, x=fn: page.run_task(pull_file, x), color=accent())],
+                                    )
+                                )
+                        else:
+                            drops_col.controls.append(ft.Text(res.get("error", f"Error {code}"), size=12, color=BAD))
+                    except Exception as ex:
+                        drops_col.controls.append(ft.Text(f"Error: {ex}", size=12, color=BAD))
+                    page.update()
+
+                controls.extend(
+                    [
+                        host_in,
+                        pin_in,
+                        ft.Switch(
+                            label="Include Vault IDs & Logins",
+                            value=state["sync_include_vault"] and vault_open(),
+                            active_color=accent(),
+                            on_change=on_inc_vault,
+                        ),
+                        ft.Row(
+                            [
+                                secondary("Test", lambda _: page.run_task(do_ping), ft.Icons.WIFI_FIND, expand=True),
+                                primary("Sync Now", lambda _: page.run_task(do_sync), ft.Icons.SYNC, expand=True),
+                            ],
+                            spacing=8,
+                        ),
+                        status_txt,
+                        ft.Divider(height=4, color=BORDER),
+                        ft.Row(
+                            [
+                                secondary("Send File", lambda _: page.run_task(pick_file, lambda path: page.run_task(send_file, path), ["pdf", "png", "jpg", "jpeg", "webp", "txt", "json"]), ft.Icons.UPLOAD_FILE, expand=True),
+                                secondary("Get Files", lambda _: page.run_task(list_laptop_files), ft.Icons.FOLDER_SHARED_OUTLINED, expand=True),
+                            ],
+                            spacing=8,
+                        ),
+                        drops_col,
+                    ]
+                )
+
+            body_col.controls = controls
+
+        rebuild_sync_body()
+        dlg = dialog(
+            "Laptop Sync & Drop",
+            [body_col],
+            [ft.TextButton("Close", on_click=lambda _: close(dlg))],
+        )
+
+    # ========================================================
     #  SETTINGS & BACKUP
     # ========================================================
     def open_settings(_=None):
@@ -1575,7 +2230,8 @@ def main(page: ft.Page):
                 old_pin,
                 pin_in,
                 remove_pin,
-                section("Backup"),
+                section("Sync & Backup"),
+                secondary("Laptop Wi-Fi Sync & File Drop", lambda _: (close(dlg), open_sync()), ft.Icons.SYNC),
                 ft.Row(
                     [
                         secondary("Export", lambda _: backup(ask_export), ft.Icons.DOWNLOAD, expand=True),
@@ -1728,6 +2384,7 @@ def main(page: ft.Page):
                     spacing=0,
                     expand=True,
                 ),
+                icon_button(ft.Icons.SYNC, open_sync, color=GOOD if sync_server.running else MUTED, tooltip="Laptop Sync"),
                 icon_button(ft.Icons.SEARCH, open_search, tooltip="Search"),
                 icon_button(ft.Icons.SETTINGS_OUTLINED, open_settings, tooltip="Settings"),
             ]
@@ -3112,7 +3769,7 @@ def main(page: ft.Page):
         def open_item_editor(existing=None):
             t_in = field("Title", value=existing.get("title", "") if existing else "")
             type_dd = dropdown("Type", existing.get("type", "Movie") if existing else "Movie", ["Movie", "Series", "Anime", "Doc"], expand=True)
-            lang_dd = dropdown("Language", existing.get("language", "Tamil") if existing else "Tamil", ["Tamil", "English", "Malayalam", "Hindi", "Telugu", "Japanese", "Korean", "Other"], expand=True)
+            lang_dd = dropdown("Language", existing.get("language", "Tamil") if existing else "Tamil", ["Tamil", "English", "Malayalam", "Hindi", "Telugu", "Kannada", "Other"], expand=True)
             st_dd = dropdown("Status", existing.get("status", "Watchlist") if existing else "Watchlist", statuses, expand=True)
             plat_dd = dropdown("Platform", existing.get("platform", "Theatre") if existing else "Theatre", ["Theatre", "Netflix", "Prime", "Hotstar", "SonyLIV", "Zee5", "Other"], expand=True)
             rate_in = number_field("Rating (1–10)", value=str(existing.get("rating", "")) if existing and existing.get("rating") else "", expand=True)
@@ -4133,6 +4790,7 @@ def main(page: ft.Page):
     refresh()
     page.run_task(play_splash)
     page.run_task(clock_task)
+    page.run_task(sync_event_watcher)
     if store.warning:
         toast(store.warning, error=True)
 
